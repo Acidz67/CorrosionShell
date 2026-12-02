@@ -127,7 +127,9 @@ impl FilePanel {
             .icon_name("folder-remote-symbolic")
             .title("Not connected")
             .build();
-        placeholder.add_css_class("compact");
+        if has_terminal {
+            placeholder.add_css_class("compact");
+        }
 
         let stack = gtk::Stack::new();
         stack.add_named(
