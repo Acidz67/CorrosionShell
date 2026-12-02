@@ -344,6 +344,66 @@ impl SshConnection {
         Ok(ShellChannel::spawn(channel))
     }
 
+    /// Like [`open_shell`](Self::open_shell), but also asks the server to set
+    /// `LC_CORROSIONSHELL_TAB=<tag>` in the shell's environment so that
+    /// [`shell_cwd`](Self::shell_cwd) can find the shell later. Most OpenSSH
+    /// servers accept `LC_*` variables (`AcceptEnv LANG LC_*`); if this one
+    /// does not, the shell still opens and `shell_cwd` returns `None`.
+    pub async fn open_tagged_shell(
+        &self,
+        cols: u32,
+        rows: u32,
+        tag: &str,
+    ) -> Result<(ShellChannel, mpsc::UnboundedReceiver<ShellEvent>)> {
+        self.ensure_authenticated()?;
+        let channel = self.handle.channel_open_session().await.map_err(proto)?;
+        // No reply wanted: a refusal is not an error.
+        let _ = channel.set_env(false, TAG_VAR, tag).await;
+        channel
+            .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+            .await
+            .map_err(proto)?;
+        channel.request_shell(true).await.map_err(proto)?;
+        Ok(ShellChannel::spawn(channel))
+    }
+
+    /// Run `command` on a separate channel and collect its output.
+    pub async fn exec(&self, command: &str) -> Result<ExecOutput> {
+        self.ensure_authenticated()?;
+        let mut channel = self.handle.channel_open_session().await.map_err(proto)?;
+        channel.exec(true, command).await.map_err(proto)?;
+        let mut out = ExecOutput::default();
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
+                russh::ChannelMsg::ExtendedData { data, .. } => out.stderr.extend_from_slice(&data),
+                russh::ChannelMsg::ExitStatus { exit_status } => out.status = Some(exit_status),
+                russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Current directory of the shell opened with
+    /// [`open_tagged_shell`](Self::open_tagged_shell) under `tag`.
+    ///
+    /// Looks through `/proc` on the server for the foreground process of the
+    /// tagged shell, so it only works on Linux servers that accepted the
+    /// tag. Returns `Ok(None)` when the directory cannot be determined.
+    pub async fn shell_cwd(&self, tag: &str) -> Result<Option<String>> {
+        if !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(Error::Protocol("invalid shell tag".into()));
+        }
+        let out = self.exec(&shell_cwd_command(tag)).await?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(text
+            .lines()
+            .map(str::trim_end)
+            .find(|l| l.starts_with('/'))
+            .map(str::to_owned))
+    }
+
     /// Open the SFTP subsystem for the file browser.
     pub async fn open_sftp(&self) -> Result<SftpFs> {
         self.ensure_authenticated()?;
@@ -361,6 +421,30 @@ impl SshConnection {
             .await
             .map_err(proto)
     }
+}
+
+/// Environment variable used to find a tab's shell on the server.
+pub const TAG_VAR: &str = "LC_CORROSIONSHELL_TAB";
+
+/// Output of [`SshConnection::exec`].
+#[derive(Debug, Default, Clone)]
+pub struct ExecOutput {
+    pub status: Option<u32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// POSIX `sh` script printing the cwd of the tagged shell's foreground
+/// process (the shell itself at a prompt, or the program it runs). Field 3
+/// of `/proc/PID/stat` after the command name is the process group and
+/// field 6 the terminal's foreground group. Wrapped in `sh -c` because the
+/// login shell may not be POSIX (fish, nushell), and written without single
+/// quotes so it can sit inside them.
+fn shell_cwd_command(tag: &str) -> String {
+    let script = format!(
+        r#"for d in /proc/[0-9]*; do grep -qaF "{TAG_VAR}={tag}" "$d/environ" 2>/dev/null || continue; s=$(cat "$d/stat" 2>/dev/null) || continue; s=${{s##*) }}; set -- $s; [ "$3" = "$6" ] && readlink "$d/cwd"; done; true"#
+    );
+    format!("sh -c '{script}'")
 }
 
 fn proto(e: russh::Error) -> Error {

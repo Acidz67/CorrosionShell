@@ -1,8 +1,9 @@
 //! Opening saved sessions in tabs.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use corrosion_core::{Error, Protocol, SessionProfile};
@@ -10,6 +11,7 @@ use corrosion_ssh::{ShellChannel, ShellEvent, SshConnection};
 use gtk::glib;
 use vte::prelude::*;
 
+use crate::file_panel::{self, FilePanel};
 use crate::login::{self, LoginRequest};
 use crate::prompts::{self, Prompter};
 use crate::terminal;
@@ -36,8 +38,14 @@ pub fn open_session(
     }
 }
 
-/// One SSH terminal tab. Survives disconnects: the banner offers to
-/// reconnect into the same terminal.
+/// Widget name of SSH tab pages, so the window can tell them apart.
+pub const SSH_PAGE_NAME: &str = "ssh-session";
+
+/// Default width of the file panel.
+const PANEL_WIDTH: i32 = 280;
+
+/// One SSH terminal tab with a remote file panel on the left. Survives
+/// disconnects: the banner offers to reconnect into the same terminal.
 struct SshTab {
     profile: SessionProfile,
     initial_secret: RefCell<Option<String>>,
@@ -52,6 +60,17 @@ struct SshTab {
     /// Bumped on every (re)connect and on close, so stale events are ignored.
     generation: Cell<u64>,
     last_size: Cell<(u32, u32)>,
+    panel: Rc<FilePanel>,
+    paned: gtk::Paned,
+    /// Marks this tab's shell on the server so its folder can be found.
+    tag: String,
+    /// Pending "where is the shell now?" check, debounced after Enter.
+    cwd_check: Cell<Option<glib::SourceId>>,
+    /// Whether finding the shell through `/proc` has worked on this server
+    /// (`None` until the first check).
+    proc_cwd: Cell<Option<bool>>,
+    /// The shell reports its folder itself (OSC 7), so no polling needed.
+    osc7: Cell<bool>,
 }
 
 impl SshTab {
@@ -59,8 +78,28 @@ impl SshTab {
         let term = terminal::new_terminal();
         let banner = adw::Banner::new("");
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.set_widget_name(SSH_PAGE_NAME);
         root.append(&banner);
-        root.append(&term);
+
+        // Filled in once the tab exists: the panel needs to reach the shell.
+        let tab_ref: Rc<RefCell<Weak<SshTab>>> = Rc::default();
+        let t = tab_ref.clone();
+        let panel = FilePanel::new(tab_view, move |dir| {
+            if let Some(tab) = t.borrow().upgrade() {
+                tab.cd_terminal(dir);
+            }
+        });
+        let paned = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_child(panel.widget())
+            .end_child(&term)
+            .resize_start_child(false)
+            .shrink_start_child(false)
+            .shrink_end_child(false)
+            .position(PANEL_WIDTH)
+            .vexpand(true)
+            .build();
+        root.append(&paned);
 
         let page = tab_view.append(&root);
         page.set_title(&profile.name);
@@ -84,14 +123,70 @@ impl SshTab {
             login_task: RefCell::default(),
             generation: Cell::new(0),
             last_size: Cell::new((0, 0)),
+            panel: panel.clone(),
+            paned: paned.clone(),
+            tag: uuid::Uuid::new_v4().to_string(),
+            cwd_check: Cell::default(),
+            proc_cwd: Cell::default(),
+            osc7: Cell::new(false),
+        });
+        tab_ref.replace(Rc::downgrade(&tab));
+        if let Some(dir) = tab.profile.initial_dir.as_deref().filter(|d| !d.is_empty()) {
+            panel.set_start_dir(dir);
+        }
+
+        // Show/hide the file panel: Ctrl+Shift+E here, or the window's
+        // header button (which activates this action on the current tab).
+        let actions = gtk::gio::SimpleActionGroup::new();
+        let toggle = gtk::gio::SimpleAction::new("toggle-files", None);
+        let weak = Rc::downgrade(&tab);
+        toggle.connect_activate(move |_, _| {
+            if let Some(tab) = weak.upgrade() {
+                tab.toggle_panel();
+            }
+        });
+        actions.add_action(&toggle);
+        root.insert_action_group("tab", Some(&actions));
+        let keys = gtk::ShortcutController::new();
+        // Capture phase, so the terminal does not swallow the keys first.
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Control><Shift>e"),
+            Some(gtk::NamedAction::new("tab.toggle-files")),
+        ));
+        root.add_controller(keys);
+
+        // Follow the terminal's folder: shells that report it (OSC 7) are
+        // tracked directly; otherwise ask the server after each Enter.
+        let weak = Rc::downgrade(&tab);
+        term.connect_current_directory_uri_changed(move |t| {
+            let Some(tab) = weak.upgrade() else { return };
+            if let Some(dir) = t
+                .current_directory_uri()
+                .and_then(|u| file_panel::path_from_uri(&u))
+            {
+                tab.osc7.set(true);
+                tab.panel.terminal_dir(&dir);
+            }
+        });
+        let weak = Rc::downgrade(&tab);
+        panel.connect_follow_enabled(move || {
+            if let Some(tab) = weak.upgrade() {
+                tab.check_cwd(Duration::ZERO);
+            }
         });
 
         // Widgets only hold weak references to the tab, so closing the
         // page frees everything.
         let weak = Rc::downgrade(&tab);
         term.connect_commit(move |_, text, _| {
-            if let Some(shell) = weak.upgrade().and_then(|t| t.shell.borrow().clone()) {
+            let Some(tab) = weak.upgrade() else { return };
+            if let Some(shell) = tab.shell.borrow().clone() {
                 shell.write(text.as_bytes());
+            }
+            if text.contains('\r') {
+                // Give the command a moment to run (e.g. `cd`), then look.
+                tab.check_cwd(Duration::from_millis(400));
             }
         });
 
@@ -162,10 +257,11 @@ impl SshTab {
             self.term.row_count().max(5) as u32,
         );
 
+        let tag = self.tag.clone();
         let task = crate::runtime().spawn(async move {
             let result = async {
                 let conn = login::login(req, prompter, status_tx).await?;
-                let (shell, events) = conn.open_shell(cols, rows).await?;
+                let (shell, events) = conn.open_tagged_shell(cols, rows, &tag).await?;
                 Ok::<_, Error>((Arc::new(conn), shell, events))
             }
             .await;
@@ -206,10 +302,32 @@ impl SshTab {
         shell: ShellChannel,
         mut events: tokio::sync::mpsc::UnboundedReceiver<ShellEvent>,
     ) {
-        self.conn.replace(Some(conn));
+        self.conn.replace(Some(conn.clone()));
         self.shell.replace(Some(shell));
         self.last_size.set((0, 0));
         self.term.grab_focus();
+
+        // File panel: SFTP on the same connection, no second login.
+        let task = crate::runtime().spawn(async move { conn.open_sftp().await });
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let Ok(result) = task.await else { return };
+            let Some(tab) = weak.upgrade() else { return };
+            if tab.generation.get() != generation {
+                return;
+            }
+            match result {
+                Ok(fs) => {
+                    tab.panel.set_fs(Some(Arc::new(fs)));
+                    // Once the shell has started, sync to its folder,
+                    // unless the profile names a folder to start in.
+                    if tab.profile.initial_dir.is_none() {
+                        tab.check_cwd(Duration::from_millis(1500));
+                    }
+                }
+                Err(e) => tab.panel.set_unavailable(&e),
+            }
+        });
 
         // Bridge tokio -> GTK main loop.
         let (tx, rx) = async_channel::unbounded();
@@ -239,7 +357,87 @@ impl SshTab {
         });
     }
 
+    fn toggle_panel(&self) {
+        let w = self.panel.widget();
+        let show = !w.is_visible();
+        w.set_visible(show);
+        if show {
+            if self.paned.position() < 120 {
+                self.paned.set_position(PANEL_WIDTH);
+            }
+        } else {
+            self.term.grab_focus();
+        }
+    }
+
+    /// `cd` the remote shell into `dir` (from the panel's menu).
+    fn cd_terminal(&self, dir: &str) {
+        let Some(shell) = self.shell.borrow().clone() else {
+            return;
+        };
+        // Leading space keeps it out of most shells' history.
+        shell.write(format!(" cd {}\r", file_panel::shell_quote(dir)).into_bytes());
+        self.panel.terminal_dir(dir);
+        // After the menu that asked for this has closed and restored focus.
+        let term = self.term.clone();
+        glib::idle_add_local_once(move || {
+            term.grab_focus();
+        });
+    }
+
+    /// Ask the server for the shell's folder after `delay`, then point the
+    /// panel there. Skipped while the shell reports its folder itself, and
+    /// given up once the server has shown it cannot answer.
+    fn check_cwd(self: &Rc<Self>, delay: Duration) {
+        if self.osc7.get()
+            || self.proc_cwd.get() == Some(false)
+            || !self.panel.follows_terminal()
+            || !self.panel.widget().is_visible()
+        {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        file_panel::debounce(&self.cwd_check, delay, move || {
+            let Some(tab) = weak.upgrade() else { return };
+            tab.cwd_check.set(None);
+            let Some(conn) = tab.conn.borrow().clone() else {
+                return;
+            };
+            let generation = tab.generation.get();
+            let tag = tab.tag.clone();
+            let task = crate::runtime().spawn(async move { conn.shell_cwd(&tag).await });
+            let weak = Rc::downgrade(&tab);
+            glib::spawn_future_local(async move {
+                let Ok(result) = task.await else { return };
+                let Some(tab) = weak.upgrade() else { return };
+                if tab.generation.get() != generation {
+                    return;
+                }
+                match result {
+                    Ok(Some(dir)) => {
+                        tab.proc_cwd.set(Some(true));
+                        tab.panel.terminal_dir(&dir);
+                    }
+                    // Never worked here (not Linux, or LC_* refused).
+                    Ok(None) | Err(_) if tab.proc_cwd.get().is_none() => {
+                        tracing::info!(
+                            "cannot track the shell's folder on {}; the file panel will not follow it",
+                            tab.profile.host
+                        );
+                        tab.proc_cwd.set(Some(false));
+                    }
+                    // Worked before: probably `sudo -i` or similar.
+                    Ok(None) | Err(_) => {}
+                }
+            });
+        });
+    }
+
     fn drop_connection(&self) {
+        if let Some(id) = self.cwd_check.take() {
+            id.remove();
+        }
+        self.panel.set_fs(None);
         if let Some(shell) = self.shell.take() {
             shell.close();
         }
