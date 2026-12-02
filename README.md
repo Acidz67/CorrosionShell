@@ -78,8 +78,28 @@ cargo run -p corrosionshell
   host, username and the login method, then **Connect** (saves and opens a
   tab) or **Save**. Leave the folder empty or type e.g. `Work/Prod` to group
   sessions in the sidebar.
-* **Connect to a saved session:** click it in the sidebar. The **⋮** menu on
-  each row has Edit, Duplicate and Delete.
+* **Session sidebar** (MobaXterm-style tree):
+  * **Double-click** a session (or select it and press **Enter**) to
+    connect. Double-click a folder, or click its arrow, to open or close
+    it; open/closed state is remembered.
+  * **Right-click** a session for Connect, Edit, Duplicate (copies the
+    stored password too), Copy Address, Move To and Delete. Right-click a
+    folder for Connect All, New Session Here, New Subfolder, Rename, Move
+    To, Expand/Collapse All and Delete Folder. Right-click empty space for
+    New Session / New Folder.
+  * **Drag** sessions or folders onto a folder to move them, or onto empty
+    space to move them to the top level.
+  * **Search** (**Ctrl+Shift+K**, or just start typing in the list) filters
+    by name, host, user, folder and protocol. **Enter** opens the first
+    match.
+  * **Quick connect:** type `user@host`, `host:2222` or
+    `rdp://admin@10.0.0.5` in the search box and press Enter to connect
+    without saving. A *Save…* button then offers to keep it.
+  * Keys: **F2** edits a session or renames a folder, **Delete** deletes,
+    **Left/Right** close/open folders, **Menu** or **Shift+F10** opens the
+    context menu. **Ctrl+Shift+B** shows or hides the sidebar.
+
+  ![Session sidebar](docs/img/session-sidebar.png)
 * **Passwords and key passphrases** are asked for when needed. Tick
   *Remember in keyring* to store them in GNOME Keyring / KWallet (Secret
   Service); they are never written to the sessions file.
