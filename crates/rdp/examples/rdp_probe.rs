@@ -53,7 +53,7 @@ async fn main() {
     }
     let frame = frames.borrow().clone().expect("no frame received");
     let mut ppm = format!("P6 {} {} 255\n", frame.width, frame.height).into_bytes();
-    for px in frame.data.chunks_exact(4) {
+    for px in frame.data.as_chunks::<4>().0 {
         ppm.extend_from_slice(&px[..3]);
     }
     std::fs::write(out, ppm).unwrap();
