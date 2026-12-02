@@ -76,6 +76,15 @@ sed -i -e '/^export GDK_BACKEND=/d' -e '/^export GTK_THEME=/d' \
 find "$APPDIR/usr/lib/gdk-pixbuf-2.0" "$APPDIR/usr/lib/gtk-4.0" -name '*.so' -type f \
     -exec patchelf --set-rpath '$ORIGIN:$ORIGIN/../../..' {} \;
 
+# linuxdeploy skips these as "present on every system", but minimal installs
+# (e.g. Debian 13 without e2fsprogs or GnuPG) lack them. Both have stable
+# ABIs, and the bundled libgcrypt and krb5 need them, so ship them too.
+for lib in libgpg-error.so.0 libcom_err.so.2; do
+    src="$(ldconfig -p | awk -v l="$lib" '$1 == l { print $NF; exit }')"
+    [ -n "$src" ] || { echo "missing $lib on build host"; exit 1; }
+    cp -L "$src" "$APPDIR/usr/lib/$lib"
+done
+
 OUT="$OUTDIR/CorrosionShell-$VERSION-$ARCH.AppImage"
 ARCH="$ARCH" appimagetool --no-appstream --runtime-file "$TOOLS/runtime" "$APPDIR" "$OUT"
 echo "Built $OUT"
