@@ -1,10 +1,15 @@
-//! Side panel in an SSH tab listing the server's files over SFTP.
+//! Remote file browser, over any [`RemoteFs`] (SFTP or FTP).
 //!
-//! The panel uses an SFTP channel on the tab's own SSH connection, so it
-//! needs no second login. It can follow the terminal's working directory
-//! (the tab tells it via [`FilePanel::terminal_dir`]), and supports opening
-//! files in the editor, upload (button or drag and drop), download,
-//! rename, delete, new folder and "cd here" in the terminal.
+//! In an SSH tab it sits beside the terminal and uses an SFTP channel on
+//! the tab's own SSH connection, so it needs no second login. There it can
+//! follow the terminal's working directory (the tab tells it via
+//! [`FilePanel::terminal_dir`]) and "cd here" in the terminal.
+//!
+//! In SFTP and FTP tabs it fills the whole tab ([`FilePanel::standalone`])
+//! and shows modification times and permissions too.
+//!
+//! Both support opening files in the editor, upload (button or drag and
+//! drop), download, rename, delete and new folder.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -15,7 +20,6 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use adw::prelude::*;
 use corrosion_core::{DirEntry, EntryKind, Error, RemoteFs};
-use corrosion_ssh::SftpFs;
 use gtk::{gdk, gio, glib};
 
 use crate::editor;
@@ -52,6 +56,9 @@ impl Reporter {
     }
 }
 
+/// `cd`s the tab's terminal into a folder.
+type CdTerminal = Box<dyn Fn(&str)>;
+
 pub struct FilePanel {
     root: adw::ToastOverlay,
     actions: gio::SimpleActionGroup,
@@ -65,19 +72,38 @@ pub struct FilePanel {
     transfer_label: gtk::Label,
     transfer_bar: gtk::ProgressBar,
     transfer_task: RefCell<Option<tokio::task::AbortHandle>>,
-    fs: RefCell<Option<Arc<SftpFs>>>,
+    fs: RefCell<Option<Arc<dyn RemoteFs>>>,
+    /// Separate session for long transfers (FTP can only do one thing at a
+    /// time per connection). Falls back to `fs`.
+    transfer_fs: RefCell<Option<Arc<dyn RemoteFs>>>,
     cwd: RefCell<Option<String>>,
     home: RefCell<Option<String>>,
     show_hidden: Cell<bool>,
     /// Bumped on each navigation so a slow listing cannot replace a newer one.
     load_gen: Cell<u64>,
     tab_view: glib::WeakRef<adw::TabView>,
-    cd_terminal: Box<dyn Fn(&str)>,
+    /// `cd`s the tab's terminal into a folder; `None` without a terminal.
+    cd_terminal: Option<CdTerminal>,
+    /// Full-tab browser: show dates and permissions in the rows.
+    detailed: bool,
+    /// Set by tabs that can log in again ("Reconnect" in the menu).
+    reconnect: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl FilePanel {
-    /// `cd_terminal` is called with a directory to `cd` the terminal into.
+    /// Panel beside a terminal. `cd_terminal` is called with a directory to
+    /// `cd` the terminal into.
     pub fn new(tab_view: &adw::TabView, cd_terminal: impl Fn(&str) + 'static) -> Rc<Self> {
+        Self::build(tab_view, Some(Box::new(cd_terminal)))
+    }
+
+    /// Browser filling a whole SFTP or FTP tab, with no terminal.
+    pub fn standalone(tab_view: &adw::TabView) -> Rc<Self> {
+        Self::build(tab_view, None)
+    }
+
+    fn build(tab_view: &adw::TabView, cd_terminal: Option<CdTerminal>) -> Rc<Self> {
+        let has_terminal = cd_terminal.is_some();
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let selection = gtk::MultiSelection::new(Some(store.clone()));
         let list = gtk::ListView::builder()
@@ -93,7 +119,8 @@ impl FilePanel {
         let follow = gtk::ToggleButton::builder()
             .icon_name("find-location-symbolic")
             .tooltip_text("Follow the terminal’s folder")
-            .active(true)
+            .active(has_terminal)
+            .visible(has_terminal)
             .build();
 
         let placeholder = adw::StatusPage::builder()
@@ -143,7 +170,7 @@ impl FilePanel {
             .build();
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&toolbar(&follow));
+        content.append(&toolbar(&follow, has_terminal));
         let path_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         path_row.set_margin_start(6);
         path_row.set_margin_end(6);
@@ -153,7 +180,9 @@ impl FilePanel {
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         content.append(&stack);
         content.append(&transfer);
-        content.set_width_request(180);
+        if has_terminal {
+            content.set_width_request(180);
+        }
 
         let root = adw::ToastOverlay::new();
         root.set_child(Some(&content));
@@ -172,15 +201,18 @@ impl FilePanel {
             transfer_bar,
             transfer_task: RefCell::default(),
             fs: RefCell::default(),
+            transfer_fs: RefCell::default(),
             cwd: RefCell::default(),
             home: RefCell::default(),
             show_hidden: Cell::new(false),
             load_gen: Cell::new(0),
             tab_view: tab_view.downgrade(),
-            cd_terminal: Box::new(cd_terminal),
+            cd_terminal,
+            detailed: !has_terminal,
+            reconnect: RefCell::default(),
         });
 
-        list.set_factory(Some(&row_factory(Rc::downgrade(&panel))));
+        list.set_factory(Some(&row_factory(Rc::downgrade(&panel), panel.detailed)));
         panel.install_actions();
 
         let weak = Rc::downgrade(&panel);
@@ -254,8 +286,18 @@ impl FilePanel {
         &self.root
     }
 
-    /// Attach the SFTP session, or detach it when the connection drops.
-    pub fn set_fs(self: &Rc<Self>, fs: Option<Arc<SftpFs>>) {
+    /// Attach the session, or detach it when the connection drops.
+    pub fn set_fs(self: &Rc<Self>, fs: Option<Arc<dyn RemoteFs>>) {
+        self.set_fs_pair(fs, None);
+    }
+
+    /// Attach a session plus a second one used for uploads and downloads.
+    pub fn set_fs_pair(
+        self: &Rc<Self>,
+        fs: Option<Arc<dyn RemoteFs>>,
+        transfer_fs: Option<Arc<dyn RemoteFs>>,
+    ) {
+        self.transfer_fs.replace(transfer_fs);
         self.load_gen.set(self.load_gen.get() + 1);
         if let Some(task) = self.transfer_task.take() {
             task.abort();
@@ -296,6 +338,20 @@ impl FilePanel {
         }
     }
 
+    /// Show a message (e.g. "Connecting…") in place of the listing.
+    pub fn show_message(&self, title: &str, description: Option<&str>) {
+        self.placeholder.set_title(title);
+        self.placeholder
+            .set_description(description.map(glib::markup_escape_text).as_deref());
+        self.stack.set_visible_child_name("placeholder");
+        self.store.remove_all();
+    }
+
+    /// The listing, for focusing after connect.
+    pub fn grab_focus(&self) {
+        self.stack.child_focus(gtk::DirectionType::TabForward);
+    }
+
     /// The connection is up but the server refused SFTP.
     pub fn set_unavailable(&self, error: &Error) {
         self.fs.replace(None);
@@ -304,7 +360,7 @@ impl FilePanel {
     }
 
     pub fn follows_terminal(&self) -> bool {
-        self.follow.is_active()
+        self.cd_terminal.is_some() && self.follow.is_active()
     }
 
     /// The terminal moved to `dir`; follow it if the user wants that.
@@ -314,6 +370,14 @@ impl FilePanel {
             && self.cwd.borrow().as_deref() != Some(dir)
         {
             self.navigate(dir.to_owned());
+        }
+    }
+
+    /// Offer "Reconnect" in the menu, calling `f`.
+    pub fn connect_reconnect(&self, f: impl Fn() + 'static) {
+        self.reconnect.replace(Some(Box::new(f)));
+        if let Some(a) = self.action("reconnect") {
+            a.set_enabled(true);
         }
     }
 
@@ -341,7 +405,7 @@ impl FilePanel {
             "copy-path",
         ] {
             if let Some(a) = self.action(name) {
-                a.set_enabled(connected);
+                a.set_enabled(connected && (name != "cd-terminal" || self.cd_terminal.is_some()));
             }
         }
         self.path_entry.set_sensitive(connected);
@@ -389,8 +453,12 @@ impl FilePanel {
         });
     }
 
-    fn fs(&self) -> Option<Arc<SftpFs>> {
+    fn fs(&self) -> Option<Arc<dyn RemoteFs>> {
         self.fs.borrow().clone()
+    }
+
+    fn transfer_fs(&self) -> Option<Arc<dyn RemoteFs>> {
+        self.transfer_fs.borrow().clone().or_else(|| self.fs())
     }
 
     fn cwd(&self) -> Option<String> {
@@ -624,14 +692,19 @@ impl FilePanel {
             p.root.clipboard().set_text(&text);
             p.toast("Path copied");
         });
+        add("reconnect", |p| {
+            if let Some(f) = p.reconnect.borrow().as_ref() {
+                f();
+            }
+        });
         add("cd-terminal", |p| {
             let sel = p.selected();
             let dir = match sel.as_slice() {
                 [item] if item.entry.kind == EntryKind::Dir => Some(item.path.clone()),
                 _ => p.cwd(),
             };
-            if let Some(dir) = dir {
-                (p.cd_terminal)(&dir);
+            if let (Some(dir), Some(cd)) = (dir, p.cd_terminal.as_ref()) {
+                cd(&dir);
             }
         });
 
@@ -648,6 +721,9 @@ impl FilePanel {
 
         self.root.insert_action_group("panel", Some(group));
         self.set_sensitive(false);
+        if let Some(a) = self.action("reconnect") {
+            a.set_enabled(false);
+        }
     }
 
     fn ask_rename(self: &Rc<Self>) {
@@ -740,7 +816,7 @@ impl FilePanel {
             p.run(
                 async move {
                     for item in &items {
-                        if let Err(e) = remove_tree(&fs, &item.path, item.entry.kind).await {
+                        if let Err(e) = remove_tree(&*fs, &item.path, item.entry.kind).await {
                             return Err((item.entry.name.clone(), e));
                         }
                     }
@@ -786,7 +862,7 @@ impl FilePanel {
             let mut count = 0;
             for path in paths {
                 let remote = join(&dir, &file_name(&path));
-                count += upload_tree(&fs, &path, &remote, &rep).await?;
+                count += upload_tree(&*fs, &path, &remote, &rep).await?;
             }
             Ok(count)
         });
@@ -845,7 +921,7 @@ impl FilePanel {
                     (None, Some(dir)) => dir.join(safe_local_name(&item.entry.name)),
                     (None, None) => continue,
                 };
-                count += download_tree(&fs, &item.path, item.entry.kind, &local, &rep).await?;
+                count += download_tree(&*fs, &item.path, item.entry.kind, &local, &rep).await?;
             }
             Ok(count)
         });
@@ -854,10 +930,10 @@ impl FilePanel {
     /// Run a transfer with the progress strip shown; one at a time.
     fn transfer_job<F, Fut>(self: &Rc<Self>, label: String, job: F)
     where
-        F: FnOnce(Arc<SftpFs>, Reporter) -> Fut,
+        F: FnOnce(Arc<dyn RemoteFs>, Reporter) -> Fut,
         Fut: Future<Output = Result<usize, Error>> + Send + 'static,
     {
-        let Some(fs) = self.fs() else { return };
+        let Some(fs) = self.transfer_fs() else { return };
         if self.transfer_task.borrow().is_some() {
             self.toast("Wait for the current transfer to finish");
             return;
@@ -967,7 +1043,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// Top row of the panel.
-fn toolbar(follow: &gtk::ToggleButton) -> gtk::Box {
+fn toolbar(follow: &gtk::ToggleButton, has_terminal: bool) -> gtk::Box {
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     bar.set_margin_start(6);
     bar.set_margin_end(6);
@@ -1012,8 +1088,13 @@ fn toolbar(follow: &gtk::ToggleButton) -> gtk::Box {
 
     let menu = gio::Menu::new();
     menu.append(Some("_Show hidden files"), Some("panel.show-hidden"));
-    menu.append(Some("Open terminal _here"), Some("panel.cd-terminal"));
+    if has_terminal {
+        menu.append(Some("Open terminal _here"), Some("panel.cd-terminal"));
+    }
     menu.append(Some("_Copy path"), Some("panel.copy-path"));
+    if !has_terminal {
+        menu.append(Some("Re_connect"), Some("panel.reconnect"));
+    }
     bar.append(
         &gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
@@ -1026,7 +1107,9 @@ fn toolbar(follow: &gtk::ToggleButton) -> gtk::Box {
 }
 
 /// Row widgets: icon, name, size; right click opens a context menu.
-fn row_factory(panel: Weak<FilePanel>) -> gtk::SignalListItemFactory {
+/// In detailed mode the rows also show the modification time and
+/// permissions, in fixed-width columns.
+fn row_factory(panel: Weak<FilePanel>, detailed: bool) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, obj| {
         let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
@@ -1038,14 +1121,25 @@ fn row_factory(panel: Weak<FilePanel>) -> gtk::SignalListItemFactory {
             .hexpand(true)
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .build();
-        let size = gtk::Label::builder()
-            .xalign(1.0)
-            .css_classes(["dim-label", "caption", "numeric"])
-            .build();
+        let column = |name: &str, chars: i32| {
+            gtk::Label::builder()
+                .name(name)
+                .xalign(1.0)
+                .width_chars(chars)
+                .css_classes(["dim-label", "caption", "numeric"])
+                .build()
+        };
+        icon.set_widget_name("icon");
+        name.set_widget_name("name");
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.append(&icon);
         row.append(&name);
-        row.append(&size);
+        if detailed {
+            row.set_spacing(16);
+            row.append(&column("modified", 16));
+            row.append(&column("mode", 10));
+        }
+        row.append(&column("size", if detailed { 8 } else { 0 }));
         list_item.set_child(Some(&row));
 
         let click = gtk::GestureClick::builder()
@@ -1066,7 +1160,7 @@ fn row_factory(panel: Weak<FilePanel>) -> gtk::SignalListItemFactory {
             }
             gesture.set_state(gtk::EventSequenceState::Claimed);
             if let Some(row) = gesture.widget() {
-                context_menu(&row, x, y, p.selected().len() > 1);
+                context_menu(&row, x, y, p.selected().len() > 1, p.cd_terminal.is_some());
             }
         });
         row.add_controller(click);
@@ -1083,31 +1177,34 @@ fn row_factory(panel: Weak<FilePanel>) -> gtk::SignalListItemFactory {
         };
         let item = data.borrow::<Item>();
         let e = &item.entry;
-        let icon = row.first_child().and_downcast::<gtk::Image>();
-        let name = icon
-            .as_ref()
-            .and_then(|i| i.next_sibling())
-            .and_downcast::<gtk::Label>();
-        let size = row.last_child().and_downcast::<gtk::Label>();
-        if let Some(icon) = icon {
-            icon.set_icon_name(Some(icon_for(e)));
-        }
-        if let Some(name) = name {
-            name.set_text(&e.name);
-        }
-        if let Some(size) = size {
-            size.set_text(&if e.kind == EntryKind::File {
-                human_size(e.size)
-            } else {
-                String::new()
-            });
+        let mut child = row.first_child();
+        while let Some(w) = child {
+            child = w.next_sibling();
+            if let Some(icon) = w.downcast_ref::<gtk::Image>() {
+                icon.set_icon_name(Some(icon_for(e)));
+                continue;
+            }
+            let Some(label) = w.downcast_ref::<gtk::Label>() else {
+                continue;
+            };
+            let text = match w.widget_name().as_str() {
+                "name" => e.name.clone(),
+                "size" if e.kind == EntryKind::File => human_size(e.size),
+                "modified" => modified_text(e).unwrap_or_default(),
+                "mode" => e
+                    .permissions
+                    .map(|m| mode_string(e.kind, m))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            label.set_text(&text);
         }
         row.set_tooltip_text(Some(&tooltip(e)));
     });
     factory
 }
 
-fn context_menu(parent: &gtk::Widget, x: f64, y: f64, many: bool) {
+fn context_menu(parent: &gtk::Widget, x: f64, y: f64, many: bool, has_terminal: bool) {
     let menu = gio::Menu::new();
     let main = gio::Menu::new();
     main.append(
@@ -1115,7 +1212,7 @@ fn context_menu(parent: &gtk::Widget, x: f64, y: f64, many: bool) {
         Some("panel.open"),
     );
     main.append(Some("_Download…"), Some("panel.download"));
-    if !many {
+    if !many && has_terminal {
         main.append(Some("Open terminal _here"), Some("panel.cd-terminal"));
     }
     menu.append_section(None, &main);
@@ -1160,14 +1257,16 @@ fn tooltip(e: &DirEntry) -> String {
     if let Some(mode) = e.permissions {
         parts.push(format!("{} ({mode:o})", mode_string(e.kind, mode)));
     }
-    if let Some(t) = e.modified
-        && let Ok(secs) = t.duration_since(UNIX_EPOCH)
-        && let Ok(dt) = glib::DateTime::from_unix_local(secs.as_secs() as i64)
-        && let Ok(s) = dt.format("%Y-%m-%d %H:%M")
-    {
+    if let Some(s) = modified_text(e) {
         parts.push(format!("Modified {s}"));
     }
     parts.join("\n")
+}
+
+fn modified_text(e: &DirEntry) -> Option<String> {
+    let secs = e.modified?.duration_since(UNIX_EPOCH).ok()?;
+    let dt = glib::DateTime::from_unix_local(secs.as_secs() as i64).ok()?;
+    dt.format("%Y-%m-%d %H:%M").ok().map(|s| s.to_string())
 }
 
 /// `ls -l` style permission string.
@@ -1238,7 +1337,7 @@ fn safe_local_name(name: &str) -> String {
 
 /// Delete a file, link, or a folder with everything in it. Links to
 /// folders are removed as links, never followed.
-async fn remove_tree(fs: &SftpFs, path: &str, kind: EntryKind) -> Result<(), Error> {
+async fn remove_tree(fs: &dyn RemoteFs, path: &str, kind: EntryKind) -> Result<(), Error> {
     if kind != EntryKind::Dir {
         return fs.remove_file(path).await;
     }
@@ -1254,7 +1353,7 @@ async fn remove_tree(fs: &SftpFs, path: &str, kind: EntryKind) -> Result<(), Err
 /// Download a file or folder; returns the number of files copied. Links to
 /// folders are skipped so a link loop cannot recurse forever.
 async fn download_tree(
-    fs: &SftpFs,
+    fs: &dyn RemoteFs,
     remote: &str,
     kind: EntryKind,
     local: &Path,
@@ -1292,7 +1391,7 @@ async fn download_tree(
 
 /// Upload a local file or folder; returns the number of files copied.
 async fn upload_tree(
-    fs: &SftpFs,
+    fs: &dyn RemoteFs,
     local: &Path,
     remote: &str,
     rep: &Reporter,

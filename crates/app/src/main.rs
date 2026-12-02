@@ -8,9 +8,11 @@
 mod connection_dialog;
 mod editor;
 mod file_panel;
+mod files_tab;
 mod keyring;
 mod login;
 mod prompts;
+mod rdp_tab;
 mod remote;
 mod sidebar;
 mod terminal;

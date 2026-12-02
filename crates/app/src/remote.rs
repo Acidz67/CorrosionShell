@@ -25,16 +25,10 @@ pub fn open_session(
 ) {
     match profile.protocol {
         Protocol::Ssh => SshTab::open(tab_view, profile, initial_secret),
-        other => {
-            let page = adw::StatusPage::builder()
-                .icon_name("dialog-information-symbolic")
-                .title(&profile.name)
-                .description(format!("{other:?} sessions are not wired into the UI yet."))
-                .build();
-            let tab = tab_view.append(&page);
-            tab.set_title(&profile.name);
-            tab_view.set_selected_page(&tab);
+        Protocol::Sftp | Protocol::Ftp | Protocol::Ftps => {
+            crate::files_tab::open(tab_view, profile, initial_secret)
         }
+        Protocol::Rdp => crate::rdp_tab::open(tab_view, profile, initial_secret),
     }
 }
 
@@ -318,7 +312,8 @@ impl SshTab {
             }
             match result {
                 Ok(fs) => {
-                    tab.panel.set_fs(Some(Arc::new(fs)));
+                    tab.panel
+                        .set_fs(Some(Arc::new(fs) as Arc<dyn corrosion_core::RemoteFs>));
                     // Once the shell has started, sync to its folder,
                     // unless the profile names a folder to start in.
                     if tab.profile.initial_dir.is_none() {

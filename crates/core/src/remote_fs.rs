@@ -24,6 +24,10 @@ pub struct DirEntry {
     pub permissions: Option<u32>,
 }
 
+/// Progress callback for streamed transfers: called with the running byte
+/// count of the current file.
+pub type ProgressFn<'a> = &'a (dyn Fn(u64) + Send + Sync);
+
 /// Implemented by SFTP and FTP backends. Paths are remote, `/`-separated.
 #[async_trait]
 pub trait RemoteFs: Send + Sync {
@@ -37,9 +41,44 @@ pub trait RemoteFs: Send + Sync {
     async fn remove_dir(&self, path: &str) -> Result<()>;
     async fn rename(&self, from: &str, to: &str) -> Result<()>;
 
-    /// Change permission bits. Defaults to unsupported (plain FTP).
+    /// Change permission bits. Defaults to unsupported.
     async fn set_permissions(&self, _path: &str, _mode: u32) -> Result<()> {
         Err(crate::Error::Unsupported("chmod"))
+    }
+
+    /// Whether `path` is a directory, following symlinks.
+    async fn is_dir(&self, path: &str) -> Result<bool>;
+
+    /// Size in bytes of the file at `path`, following symlinks.
+    async fn size(&self, path: &str) -> Result<u64>;
+
+    /// Copy the remote file `remote` to the local file `local`, reporting
+    /// progress. Backends should stream; the default reads it all into
+    /// memory first.
+    async fn download(
+        &self,
+        remote: &str,
+        local: &std::path::Path,
+        progress: ProgressFn<'_>,
+    ) -> Result<u64> {
+        let data = self.read_file(remote).await?;
+        std::fs::write(local, &data)?;
+        progress(data.len() as u64);
+        Ok(data.len() as u64)
+    }
+
+    /// Copy the local file `local` to `remote`, creating or truncating it.
+    /// Backends should stream; the default reads it all into memory first.
+    async fn upload(
+        &self,
+        local: &std::path::Path,
+        remote: &str,
+        progress: ProgressFn<'_>,
+    ) -> Result<u64> {
+        let data = std::fs::read(local)?;
+        self.write_file(remote, &data).await?;
+        progress(data.len() as u64);
+        Ok(data.len() as u64)
     }
 }
 
