@@ -150,6 +150,7 @@ AdwApplicationWindow
         └── AdwTabView
             ├── SSH tab:  GtkPaned [ SFTP file panel | VTE terminal ]
             ├── SFTP/FTP tab: file browser
+            ├── Transfer tab: [ local files | ⇄ | remote FilePanel ] on the session's connection
             ├── Editor tab: GtkSourceView (save = upload)
             └── RDP tab: framebuffer widget (GdkMemoryTexture)
 ```

@@ -15,6 +15,7 @@ use crate::file_panel::{self, FilePanel};
 use crate::login::{self, LoginRequest};
 use crate::prompts::{self, Prompter};
 use crate::terminal;
+use crate::transfer_tab::{Source, TransferLinks};
 
 /// Open `profile` in a new tab. `initial_secret` is a password or key
 /// passphrase the user just typed in the connection dialog.
@@ -65,6 +66,9 @@ struct SshTab {
     proc_cwd: Cell<Option<bool>>,
     /// The shell reports its folder itself (OSC 7), so no polling needed.
     osc7: Cell<bool>,
+    tab_view: glib::WeakRef<adw::TabView>,
+    /// Side-by-side transfer tabs riding on this tab's connection.
+    transfers: TransferLinks,
 }
 
 impl SshTab {
@@ -123,6 +127,8 @@ impl SshTab {
             cwd_check: Cell::default(),
             proc_cwd: Cell::default(),
             osc7: Cell::new(false),
+            tab_view: tab_view.downgrade(),
+            transfers: TransferLinks::default(),
         });
         tab_ref.replace(Rc::downgrade(&tab));
         if let Some(dir) = tab.profile.initial_dir.as_deref().filter(|d| !d.is_empty()) {
@@ -140,6 +146,20 @@ impl SshTab {
             }
         });
         actions.add_action(&toggle);
+        let transfer = gtk::gio::SimpleAction::new("open-transfer", None);
+        let weak = Rc::downgrade(&tab);
+        transfer.connect_activate(move |_, _| {
+            if let Some(tab) = weak.upgrade() {
+                tab.open_transfer();
+            }
+        });
+        actions.add_action(&transfer);
+        let weak = Rc::downgrade(&tab);
+        panel.connect_open_transfer(move || {
+            if let Some(tab) = weak.upgrade() {
+                tab.open_transfer();
+            }
+        });
         root.insert_action_group("tab", Some(&actions));
         let keys = gtk::ShortcutController::new();
         // Capture phase, so the terminal does not swallow the keys first.
@@ -298,6 +318,7 @@ impl SshTab {
     ) {
         self.conn.replace(Some(conn.clone()));
         self.shell.replace(Some(shell));
+        self.transfers.attach_all(&Source::Ssh(conn.clone()));
         self.last_size.set((0, 0));
         self.term.grab_focus();
 
@@ -350,6 +371,20 @@ impl SshTab {
                 tab.disconnected(exit_status);
             }
         });
+    }
+
+    /// Open a side-by-side local/remote transfer tab on this connection.
+    fn open_transfer(&self) {
+        let (Some(conn), Some(tab_view)) = (self.conn.borrow().clone(), self.tab_view.upgrade())
+        else {
+            return;
+        };
+        self.transfers.open(
+            &tab_view,
+            &self.profile,
+            Source::Ssh(conn),
+            self.panel.current_dir(),
+        );
     }
 
     fn toggle_panel(&self) {
@@ -433,6 +468,7 @@ impl SshTab {
             id.remove();
         }
         self.panel.set_fs(None);
+        self.transfers.detach_all();
         if let Some(shell) = self.shell.take() {
             shell.close();
         }
