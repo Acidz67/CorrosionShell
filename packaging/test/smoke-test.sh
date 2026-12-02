@@ -62,6 +62,8 @@ if [ "${PKG##*.}" != AppImage ]; then
   test -x /usr/bin/corrosionshell
   test -f /usr/share/applications/io.github.acidz67.CorrosionShell.desktop
   test -f /usr/share/icons/hicolor/scalable/apps/io.github.acidz67.CorrosionShell.svg
+  test -f /usr/share/icons/hicolor/symbolic/apps/io.github.acidz67.CorrosionShell-symbolic.svg
+  test -f /usr/share/icons/hicolor/48x48/apps/io.github.acidz67.CorrosionShell.png
   test -f /usr/share/metainfo/io.github.acidz67.CorrosionShell.metainfo.xml
   echo ok
 fi

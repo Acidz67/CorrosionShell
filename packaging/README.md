@@ -18,7 +18,7 @@ glibc 2.39 or newer and needs nothing else installed.
 |---|---|
 | `io.github.acidz67.CorrosionShell.desktop` | Applications-menu entry |
 | `io.github.acidz67.CorrosionShell.metainfo.xml` | AppStream metadata (software centres) |
-| `icons/` | App icon: SVG source plus 128 and 256 px PNGs rendered from it |
+| `icons/` | App icon: full-colour SVG source, a `-symbolic.svg` for panels and the overview, and 16 to 512 px PNGs rendered from the SVG |
 | `appimage/build-appimage.sh` | Builds the AppImage for the host architecture |
 | `test/smoke-test.sh` | Installs a package in a clean container and checks the window opens |
 
@@ -28,7 +28,7 @@ The `.deb` and `.rpm` contents are listed in `crates/app/Cargo.toml` under
 If you change the SVG icon, re-render the PNGs:
 
 ```sh
-for s in 128 256; do
+for s in 16 32 48 64 128 256 512; do
   rsvg-convert -w $s -h $s icons/io.github.acidz67.CorrosionShell.svg \
     -o icons/io.github.acidz67.CorrosionShell-$s.png
 done
