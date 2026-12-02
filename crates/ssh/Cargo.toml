@@ -14,3 +14,6 @@ russh-sftp.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+corrosion-core.workspace = true

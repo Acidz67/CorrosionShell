@@ -1,0 +1,256 @@
+//! End-to-end test against a throwaway OpenSSH server.
+//!
+//! Starts `/usr/sbin/sshd` on a random localhost port with its own host key
+//! and `authorized_keys`, logging in as the current user. Skipped (with a
+//! note on stderr) when `sshd` or `ssh-keygen` is not installed.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use corrosion_core::{Error, RemoteFs};
+use corrosion_ssh::{
+    ConnectOptions, HostKeyInfo, HostKeyVerifier, KeyLoadError, ShellEvent, SshConnection,
+    load_private_key,
+};
+
+const SSHD: &str = "/usr/sbin/sshd";
+const PASSPHRASE: &str = "correct horse";
+
+struct Server {
+    child: Child,
+    port: u16,
+    dir: PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn have(tool: &str) -> bool {
+    Command::new(tool)
+        .arg("-?")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+fn keygen(path: &Path, passphrase: &str) {
+    let ok = Command::new("ssh-keygen")
+        .args([
+            "-q", "-t", "ed25519", "-N", passphrase, "-C", "cs-test", "-f",
+        ])
+        .arg(path)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "ssh-keygen failed");
+}
+
+fn current_user() -> String {
+    let out = Command::new("id").arg("-un").output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn running_as_root() -> bool {
+    let out = Command::new("id").arg("-u").output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim() == "0"
+}
+
+fn start_server() -> Option<Server> {
+    if !Path::new(SSHD).exists() || !have("ssh-keygen") {
+        eprintln!("skipping: {SSHD} or ssh-keygen not installed");
+        return None;
+    }
+    let dir = std::env::temp_dir().join(format!("cs-sshd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    keygen(&dir.join("host_key"), "");
+    keygen(&dir.join("id_plain"), "");
+    keygen(&dir.join("id_locked"), PASSPHRASE);
+    let mut authorized = std::fs::read_to_string(dir.join("id_plain.pub")).unwrap();
+    authorized += &std::fs::read_to_string(dir.join("id_locked.pub")).unwrap();
+    std::fs::write(dir.join("authorized_keys"), authorized).unwrap();
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = format!(
+        "Port {port}\n\
+         ListenAddress 127.0.0.1\n\
+         HostKey {dir}/host_key\n\
+         PidFile {dir}/sshd.pid\n\
+         AuthorizedKeysFile {dir}/authorized_keys\n\
+         PasswordAuthentication no\n\
+         KbdInteractiveAuthentication no\n\
+         UsePAM no\n\
+         StrictModes no\n\
+         PermitRootLogin prohibit-password\n\
+         Subsystem sftp internal-sftp\n\
+         LogLevel ERROR\n",
+        dir = dir.display()
+    );
+    std::fs::write(dir.join("sshd_config"), config).unwrap();
+    // Needed when the tests run as root.
+    let _ = std::fs::create_dir_all("/run/sshd");
+
+    let child = Command::new(SSHD)
+        .args(["-D", "-e", "-f"])
+        .arg(dir.join("sshd_config"))
+        .spawn()
+        .expect("spawn sshd");
+    let server = Server { child, port, dir };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < deadline, "sshd did not start listening");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Some(server)
+}
+
+/// Counts prompts and answers with a fixed choice.
+struct Verifier {
+    accept: bool,
+    asked: AtomicUsize,
+}
+
+impl Verifier {
+    fn new(accept: bool) -> Arc<Self> {
+        Arc::new(Self {
+            accept,
+            asked: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl HostKeyVerifier for Verifier {
+    async fn confirm_unknown_key(&self, info: &HostKeyInfo) -> bool {
+        assert!(info.fingerprint.starts_with("SHA256:"), "{info:?}");
+        assert_eq!(info.algorithm, "ssh-ed25519");
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.accept
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_shell_and_sftp_against_local_sshd() {
+    let Some(server) = start_server() else { return };
+    let user = current_user();
+    let known_hosts = server.dir.join("known_hosts");
+    let mut opts = ConnectOptions::new("127.0.0.1", server.port);
+    opts.known_hosts = Some(known_hosts.clone());
+
+    // 1. Unknown host key, user says no: nothing is recorded.
+    let no = Verifier::new(false);
+    let err = SshConnection::connect(&opts, no.clone())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::Cancelled), "{err:?}");
+    assert_eq!(no.asked.load(Ordering::SeqCst), 1);
+    assert!(!known_hosts.exists());
+
+    // 2. User says yes: the key is recorded as [host]:port.
+    let yes = Verifier::new(true);
+    let mut conn = SshConnection::connect(&opts, yes.clone()).await.unwrap();
+    assert_eq!(yes.asked.load(Ordering::SeqCst), 1);
+    let recorded = std::fs::read_to_string(&known_hosts).unwrap();
+    let entry = format!("[127.0.0.1]:{} ssh-ed25519 ", server.port);
+    assert!(recorded.starts_with(&entry), "{recorded}");
+
+    // Passwords are disabled on this server, so it points us at publickey.
+    let r = conn.auth_password(&user, "nope").await.unwrap();
+    assert!(!r.success());
+    assert!(r.allows("publickey"), "{r:?}");
+
+    // Encrypted key: needs a passphrase, rejects a wrong one.
+    let locked = server.dir.join("id_locked");
+    assert!(matches!(
+        load_private_key(&locked, None),
+        Err(KeyLoadError::NeedsPassphrase)
+    ));
+    assert!(matches!(
+        load_private_key(&locked, Some("wrong")),
+        Err(KeyLoadError::WrongPassphrase)
+    ));
+    let key = load_private_key(&locked, Some(PASSPHRASE)).unwrap();
+    assert!(conn.auth_key(&user, &key).await.unwrap().success());
+    assert!(conn.is_authenticated());
+
+    // Shell round trip. A non-root sshd cannot hand out a PTY (it fails to
+    // chown it), so this part needs the tests to run as root.
+    if running_as_root() {
+        let (shell, mut events) = conn.open_shell(80, 24).await.unwrap();
+        shell.write(b"echo cs-$((40+2)); exit\n".to_vec());
+        let mut output = Vec::new();
+        let collect = async {
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    ShellEvent::Data(d) => output.extend_from_slice(&d),
+                    ShellEvent::Exit(_) => {}
+                    ShellEvent::Closed => break,
+                }
+            }
+        };
+        let finished = tokio::time::timeout(Duration::from_secs(10), collect)
+            .await
+            .is_ok();
+        let text = String::from_utf8_lossy(&output);
+        assert!(finished, "shell did not exit; output so far: {text}");
+        assert!(text.contains("cs-42"), "shell output: {text}");
+    } else {
+        eprintln!("skipping the PTY shell check: sshd is not running as root");
+    }
+
+    // SFTP on the same connection.
+    let fs = conn.open_sftp().await.unwrap();
+    let home = fs.home_dir().await.unwrap();
+    assert!(home.starts_with('/'));
+    let path = format!("{}/sftp-roundtrip.txt", server.dir.display());
+    fs.write_file(&path, b"hello").await.unwrap();
+    assert_eq!(fs.read_file(&path).await.unwrap(), b"hello");
+    conn.disconnect().await.unwrap();
+
+    // 3. Known key: connects without asking.
+    let quiet = Verifier::new(false);
+    let mut conn = SshConnection::connect(&opts, quiet.clone()).await.unwrap();
+    assert_eq!(quiet.asked.load(Ordering::SeqCst), 0);
+    let plain = load_private_key(&server.dir.join("id_plain"), None).unwrap();
+    assert!(conn.auth_key(&user, &plain).await.unwrap().success());
+    conn.disconnect().await.unwrap();
+
+    // 4. Changed key: swap in another key for the same host; always rejected.
+    let other = server.dir.join("other_host_key");
+    keygen(&other, "");
+    let other_pub = std::fs::read_to_string(other.with_extension("pub")).unwrap();
+    let other_pub: Vec<&str> = other_pub.split_whitespace().take(2).collect();
+    std::fs::write(
+        &known_hosts,
+        format!("[127.0.0.1]:{} {}\n", server.port, other_pub.join(" ")),
+    )
+    .unwrap();
+    let trusting = Verifier::new(true);
+    let err = SshConnection::connect(&opts, trusting.clone())
+        .await
+        .err()
+        .unwrap();
+    match err {
+        Error::HostKeyChanged { line, .. } => assert_eq!(line, 1),
+        other => panic!("expected HostKeyChanged, got {other:?}"),
+    }
+    assert_eq!(trusting.asked.load(Ordering::SeqCst), 0);
+    drop(server);
+}

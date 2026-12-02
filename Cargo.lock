@@ -599,6 +599,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "async-trait",
  "corrosion-core",
  "corrosion-ftp",
  "corrosion-rdp",
@@ -610,6 +611,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "vte4",
 ]
 

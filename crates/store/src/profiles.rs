@@ -52,6 +52,14 @@ impl ProfileStore {
         Ok(Self { path, profiles })
     }
 
+    /// An empty store that will be written to `path` on [`save`](Self::save).
+    pub fn empty(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            profiles: Vec::new(),
+        }
+    }
+
     /// Write atomically (temp file + rename) so a crash never truncates it.
     pub fn save(&self) -> Result<(), ProfileStoreError> {
         let io = |source| ProfileStoreError::Io {

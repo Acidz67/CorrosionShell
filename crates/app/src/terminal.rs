@@ -1,10 +1,10 @@
 use adw::prelude::*;
-use corrosion_ssh::{ShellChannel, ShellEvent};
 use gtk::glib;
-use tokio::sync::mpsc;
 use vte::prelude::*;
 
-fn new_terminal() -> vte::Terminal {
+/// A VTE terminal with our defaults and clipboard shortcuts
+/// (Ctrl+Shift+C / Ctrl+Shift+V, as in GNOME Terminal).
+pub fn new_terminal() -> vte::Terminal {
     let term = vte::Terminal::builder()
         .hexpand(true)
         .vexpand(true)
@@ -13,6 +13,28 @@ fn new_terminal() -> vte::Terminal {
     term.set_font(Some(&gtk::pango::FontDescription::from_string(
         "Monospace 11",
     )));
+
+    let keys = gtk::ShortcutController::new();
+    keys.set_scope(gtk::ShortcutScope::Local);
+    let shortcut = |trigger: &str, f: fn(&vte::Terminal)| {
+        gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string(trigger),
+            Some(gtk::CallbackAction::new(move |w, _| {
+                if let Some(t) = w.downcast_ref::<vte::Terminal>() {
+                    f(t);
+                }
+                glib::Propagation::Stop
+            })),
+        )
+    };
+    keys.add_shortcut(shortcut("<Control><Shift>c", |t| {
+        if t.has_selection() {
+            t.copy_clipboard_format(vte::Format::Text);
+        }
+    }));
+    // Pasting goes through VTE, which emits `commit`, so remote shells get it.
+    keys.add_shortcut(shortcut("<Control><Shift>v", |t| t.paste_clipboard()));
+    term.add_controller(keys);
     term
 }
 
@@ -41,55 +63,12 @@ pub fn open_local(tab_view: &adw::TabView) {
     term.grab_focus();
 }
 
-/// Bind a VTE widget to a remote SSH shell: keystrokes go to the channel,
-/// channel output is fed into the widget, and size changes are forwarded.
-pub fn attach_remote(
-    term: &vte::Terminal,
-    shell: ShellChannel,
-    mut events: mpsc::UnboundedReceiver<ShellEvent>,
-    keepalive: impl std::any::Any,
-) {
-    let input = shell.clone();
-    term.connect_commit(move |_, text, _| input.write(text.as_bytes()));
-
-    // VTE has no resize signal for the grid, so check on each frame.
-    let resize = shell.clone();
-    let last = std::cell::Cell::new((0, 0));
-    term.add_tick_callback(move |t, _| {
-        let size = (t.column_count() as u32, t.row_count() as u32);
-        if size != last.get() && size.0 > 0 {
-            last.set(size);
-            resize.resize(size.0, size.1);
-        }
-        glib::ControlFlow::Continue
-    });
-
-    // Bridge tokio -> GTK main loop.
-    let (tx, rx) = async_channel::unbounded();
-    crate::runtime().spawn(async move {
-        while let Some(ev) = events.recv().await {
-            if tx.send(ev).await.is_err() {
-                break;
-            }
-        }
-    });
-    let term = term.clone();
-    glib::spawn_future_local(async move {
-        // Owning `keepalive` here keeps the SSH connection open until the
-        // shell ends.
-        let _keepalive = keepalive;
-        while let Ok(ev) = rx.recv().await {
-            match ev {
-                ShellEvent::Data(bytes) => term.feed(&bytes),
-                ShellEvent::Exit(_) | ShellEvent::Closed => {
-                    term.feed(b"\r\n[session closed]\r\n");
-                    break;
-                }
-            }
-        }
-    });
+/// Write a status line in dim text, so it stands apart from remote output.
+pub fn feed_status(term: &vte::Terminal, text: &str) {
+    term.feed(format!("\x1b[2m{}\x1b[0m\r\n", text.replace('\n', "\r\n")).as_bytes());
 }
 
-pub fn new_remote_terminal() -> vte::Terminal {
-    new_terminal()
+/// Write an error line in bold red.
+pub fn feed_error(term: &vte::Terminal, text: &str) {
+    term.feed(format!("\x1b[1;31m{}\x1b[0m\r\n", text.replace('\n', "\r\n")).as_bytes());
 }
