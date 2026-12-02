@@ -1,0 +1,179 @@
+# CorrosionShell architecture
+
+CorrosionShell is a Linux desktop client for **SSH, SFTP, FTP/FTPS and RDP**,
+written in Rust, targeting **x86_64 and aarch64**.
+
+Required features, and where each lives:
+
+| Feature | Where |
+|---|---|
+| SSH terminal with key auth (ed25519, ECDSA, RSA, passphrases) | `corrosion-ssh` + VTE widget in `corrosionshell` |
+| Saved sessions for many servers, grouped in folders | `corrosion-core::SessionProfile`, `corrosion-store::ProfileStore` |
+| Secure credential storage | `corrosion-store::SecretStore` (Secret Service via `oo7`) |
+| Tabs for concurrent sessions | `adw::TabView` in `corrosionshell` |
+| Remote file browser for SSH/SFTP and FTP/FTPS | `corrosion-core::RemoteFs`, implemented by `SftpFs` and `FtpFs` |
+| Syntax-highlighted text editor (edit remote files in place) | GtkSourceView 5 in `corrosionshell::editor` |
+| RDP | `corrosion-rdp` (IronRDP) |
+
+## 1. GUI toolkit: GTK4 + libadwaita
+
+**Decision:** GTK4 via `gtk4-rs`, with `libadwaita`, **VTE** (terminal) and
+**GtkSourceView 5** (editor).
+
+Why: the two hardest widgets in this app are a correct terminal emulator and
+a real code editor. GTK is the only toolkit where both already exist as
+mature, maintained widgets with Rust bindings:
+
+* **VTE** is the terminal used by GNOME Terminal, Ptyxis, Tilix and Remmina.
+  It handles xterm-256color, true colour, Unicode/wide chars, mouse
+  reporting, selection, search, hyperlinks and scrollback. We do not spawn
+  a local process for SSH tabs: bytes from the SSH channel go into
+  `Terminal::feed`, and keystrokes come back through the `commit` signal.
+* **GtkSourceView 5** gives syntax highlighting for ~150 languages, line
+  numbers, search/replace, auto-indent, bracket matching, light/dark
+  schemes, and undo.
+* **libadwaita** gives `TabView`/`TabBar` (drag-reorder, detach to new
+  window, pinning), the split-view sidebar, toasts and dialogs, and it
+  follows the system dark mode.
+
+Alternatives considered:
+
+| Toolkit | Verdict |
+|---|---|
+| egui / eframe | Fast to prototype, but we would need to write the terminal (`alacritty_terminal` + custom renderer) and the editor ourselves. Large risk for "full feature rich". |
+| iced | Same gap: `iced_term` is young and there is no editor of GtkSourceView's calibre. |
+| Slint | Good for forms, no terminal or code editor widgets. |
+| Tauri (web UI) | Possible with xterm.js + Monaco, but it adds a WebView and a JS stack, which defeats the "Rust client" goal. |
+
+Cost of the choice: GTK, VTE and GtkSourceView are C libraries, so builds
+need the `-dev` packages (see README) and we compile natively on each
+architecture rather than cross-compiling. Ubuntu 24.04 / Debian 13 are the
+baseline: GTK 4.14, libadwaita 1.5, VTE 0.76, GtkSourceView 5.12. The crate
+feature flags in `Cargo.toml` (`v4_14`, `v1_5`, `v0_76`, `v5_12`) pin us to
+those, so the binary runs on any distro at least that new.
+
+## 2. Protocol crates
+
+| Protocol | Crate | Notes |
+|---|---|---|
+| SSH | [`russh`](https://crates.io/crates/russh) 0.65 | Pure Rust, async (tokio). Built with the `ring` backend (no cmake/C toolchain for crypto, builds cleanly on aarch64). Supports OpenSSH key formats, encrypted keys, ssh-agent, keyboard-interactive, `known_hosts`. |
+| SFTP | [`russh-sftp`](https://crates.io/crates/russh-sftp) 4 | Runs over a russh channel, so a terminal tab and its file browser share **one** login. |
+| FTP / FTPS | [`suppaftp`](https://crates.io/crates/suppaftp) 13 | Async tokio API, explicit TLS via rustls (`ring`) with the distro CA store (`rustls-native-certs`). MLSD with LIST fallback. |
+| RDP | [`ironrdp-*`](https://github.com/Devolutions/IronRDP) | Pure Rust, used in production by Devolutions. We depend on the individual crates (`ironrdp-connector` 0.12, `-session`, `-graphics`, `-input`, `-tokio`), not the `ironrdp` meta crate, because the meta crate lags behind and pins RustCrypto pre-releases that conflict with russh. |
+| Secrets | [`oo7`](https://crates.io/crates/oo7) 0.7 | Pure Rust Secret Service client (GNOME Keyring, KWallet). Inside Flatpak it switches to the sandboxed encrypted-file keyring automatically. |
+
+FreeRDP via FFI was considered for RDP. It is more complete today (RemoteFX,
+H.264/AVC444, smart cards), but it is a large C dependency with its own
+event loop. IronRDP keeps the build pure-Rust-plus-GTK and fits the tokio
+model. If a codec gap appears, an out-of-process FreeRDP helper is the
+fallback.
+
+## 3. Workspace layout
+
+```
+crates/
+  core/   corrosion-core   Domain model. No I/O, no GUI.
+                           SessionProfile, Protocol, AuthMethod,
+                           RemoteFs trait, DirEntry, Error.
+  store/  corrosion-store  ProfileStore (TOML) + SecretStore (keyring).
+  ssh/    corrosion-ssh    SshConnection, ShellChannel, SftpFs (RemoteFs).
+  ftp/    corrosion-ftp    FtpFs (RemoteFs), plain or explicit TLS.
+  rdp/    corrosion-rdp    RdpSettings, RdpSession (stub for now).
+  app/    corrosionshell   GTK4 binary: window, tabs, sidebar,
+                           terminal, editor, file browser.
+```
+
+Dependency direction is strictly `app -> {store, ssh, ftp, rdp} -> core`.
+Protocol crates never depend on GTK, so they can be tested headless and
+reused by a future CLI.
+
+## 4. Threading model
+
+* GTK owns the main thread. Widgets are only touched there.
+* One shared multi-threaded **tokio runtime** (`corrosionshell::runtime()`)
+  runs all network I/O.
+* Work goes UI -> tokio with `runtime().spawn(...)`. Results come back
+  over `async-channel`, awaited on the GTK main loop with
+  `glib::spawn_future_local`. No blocking calls on the main thread, ever.
+* Each SSH shell is driven by one tokio task (`corrosion-ssh::shell`)
+  that owns the channel and multiplexes input, resize and output via
+  `tokio::select!`.
+* FTP has a single control connection, so `FtpFs` serialises commands with
+  a mutex. Long transfers will use a second `FtpFs` so browsing stays
+  responsive.
+
+## 5. Sessions and credentials
+
+* Profiles are stored in `$XDG_CONFIG_HOME/corrosionshell/sessions.toml`
+  (written atomically). They hold **no secrets**: host, port, user,
+  protocol, auth method, key path, folder.
+* Passwords and key passphrases go into the Secret Service, keyed by
+  `{application, profile id, kind}`. Deleting a profile deletes its secrets.
+* Private keys stay where they are on disk (`~/.ssh/...`); we store the path
+  only. ssh-agent is supported so keys never need to be read by us at all.
+* Host keys are checked against `~/.ssh/known_hosts` (shared with OpenSSH).
+  Unknown keys will prompt with the fingerprint; changed keys are always
+  rejected with a clear warning.
+* Never log secrets: `Credentials` has a redacting `Debug` impl.
+
+## 6. UI structure
+
+```
+AdwApplicationWindow
+└── AdwOverlaySplitView
+    ├── sidebar: saved sessions (folders, search, + / edit / delete)
+    └── content: AdwToolbarView
+        ├── header bar (new tab menu, connect, settings)
+        ├── AdwTabBar
+        └── AdwTabView
+            ├── SSH tab:  GtkPaned [ VTE terminal | SFTP file browser ]
+            ├── SFTP/FTP tab: file browser
+            ├── Editor tab: GtkSourceView (save = upload)
+            └── RDP tab: framebuffer widget (GdkMemoryTexture)
+```
+
+File browser: `GtkColumnView` over a `gio::ListStore` of entries (name,
+size, modified, permissions), breadcrumb path bar, drag and drop to and from
+the desktop, upload/download queue with progress, rename, delete, mkdir,
+chmod. Double-clicking a text file opens it in an editor tab; Ctrl+S writes
+it back through `RemoteFs::write_file`.
+
+RDP: decoded frames from IronRDP are copied into a `GdkMemoryTexture` and
+drawn by a custom widget; keyboard and pointer events are translated with
+`ironrdp-input`. Dynamic resize uses the Display Control channel.
+
+## 7. Builds, CI and packaging
+
+* CI (`.github/workflows/ci.yml`) builds natively on GitHub's
+  `ubuntu-24.04` (x86_64) and `ubuntu-24.04-arm` (aarch64) runners: fmt,
+  clippy with `-D warnings`, tests, and a release build uploaded as an
+  artifact per architecture. Native ARM runners avoid cross-compiling GTK.
+* Packaging plan: **Flatpak** first (GNOME runtime ships GTK, VTE,
+  GtkSourceView; covers every distro and both arches), then `.deb` via
+  `cargo-deb`, then AppImage.
+* MSRV is Rust 1.95, driven by `oo7` and IronRDP.
+
+## 8. Milestones
+
+1. **SSH terminal (usable daily).** Connection dialog (new/edit/delete
+   profile), password prompt, unknown-host-key prompt, ssh-agent and
+   keyboard-interactive auth, terminal settings (font, palette, scrollback),
+   copy/paste, find, reconnect.
+2. **File browser.** SFTP pane in SSH tabs and standalone SFTP tabs; FTP/FTPS
+   tabs; transfer queue; open-in-editor with save-back; host certificates.
+3. **RDP.** IronRDP connection loop, framebuffer widget, input, clipboard,
+   dynamic resize, NLA.
+4. **Polish.** Import from `~/.ssh/config`, session folders and search, port
+   forwarding, jump hosts (ProxyJump), split terminals, Flatpak release.
+
+## 9. Known risks
+
+* **RustCrypto pre-release churn.** russh, IronRDP and friends depend on
+  pre-release versions of RustCrypto crates. Only some version combinations
+  resolve; `Cargo.lock` is committed and upgrades should be done as a
+  group, checked with `cargo update` + full build.
+* **VTE feed model.** Feeding remote bytes into VTE is well-trodden
+  (Remmina does it), but VTE has no grid-resize signal; we poll the grid
+  size on the frame clock and send `window-change` when it changes.
+* **RDP codec coverage.** IronRDP supports RemoteFX and bitmap codecs; H.264
+  (AVC444) support is newer. Fall back to FreeRDP out of process if needed.

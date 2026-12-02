@@ -1,0 +1,27 @@
+[package]
+name = "corrosionshell"
+description = "CorrosionShell: SSH, SFTP, FTP and RDP client for Linux."
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "corrosionshell"
+path = "src/main.rs"
+
+[dependencies]
+corrosion-core.workspace = true
+corrosion-store.workspace = true
+corrosion-ssh.workspace = true
+corrosion-ftp.workspace = true
+corrosion-rdp.workspace = true
+adw.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+gtk.workspace = true
+sourceview.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vte.workspace = true

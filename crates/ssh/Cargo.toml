@@ -1,0 +1,16 @@
+[package]
+name = "corrosion-ssh"
+description = "SSH shell and SFTP file access for CorrosionShell, built on russh."
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+corrosion-core.workspace = true
+async-trait.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
