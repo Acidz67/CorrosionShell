@@ -10,12 +10,14 @@ mod editor;
 mod file_panel;
 mod files_tab;
 mod keyring;
+mod local_panel;
 mod login;
 mod prompts;
 mod rdp_tab;
 mod remote;
 mod sidebar;
 mod terminal;
+mod transfer_tab;
 mod window;
 
 use std::sync::OnceLock;

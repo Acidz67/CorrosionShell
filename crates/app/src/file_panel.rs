@@ -9,7 +9,8 @@
 //! and shows modification times and permissions too.
 //!
 //! Both support opening files in the editor, upload (button or drag and
-//! drop), download, rename, delete and new folder.
+//! drop), download, rename, delete and new folder. Rows can be dragged onto
+//! the local side of a transfer tab ([`RemoteDrag`]) to download them.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -88,6 +89,31 @@ pub struct FilePanel {
     detailed: bool,
     /// Set by tabs that can log in again ("Reconnect" in the menu).
     reconnect: RefCell<Option<Box<dyn Fn()>>>,
+    /// Set by tabs that can open a side-by-side transfer tab.
+    open_transfer: RefCell<Option<Box<dyn Fn()>>>,
+    transfer_button: gtk::Button,
+    /// Called after every upload or download, whatever its outcome.
+    transfer_finished: RefCell<Vec<Box<dyn Fn()>>>,
+}
+
+/// Remote rows being dragged, offered to drop targets inside the app as a
+/// [`glib::BoxedAnyObject`]. Dropping them on a local folder downloads them.
+pub struct RemoteDrag {
+    panel: Weak<FilePanel>,
+    items: Vec<Item>,
+}
+
+impl RemoteDrag {
+    /// Download the dragged items into the local folder `dir`.
+    pub fn download_into(&self, dir: PathBuf) -> bool {
+        match self.panel.upgrade() {
+            Some(p) if p.fs.borrow().is_some() && !self.items.is_empty() => {
+                p.download(self.items.clone(), None, Some(dir));
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl FilePanel {
@@ -171,8 +197,16 @@ impl FilePanel {
             .transition_type(gtk::RevealerTransitionType::SlideUp)
             .build();
 
+        let transfer_button = gtk::Button::builder()
+            .icon_name("view-dual-symbolic")
+            .tooltip_text("Open a side-by-side transfer tab (local ⇄ remote)")
+            .action_name("panel.open-transfer")
+            .css_classes(["flat"])
+            .visible(false)
+            .build();
+
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&toolbar(&follow, has_terminal));
+        content.append(&toolbar(&follow, &transfer_button, has_terminal));
         let path_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         path_row.set_margin_start(6);
         path_row.set_margin_end(6);
@@ -212,6 +246,9 @@ impl FilePanel {
             cd_terminal,
             detailed: !has_terminal,
             reconnect: RefCell::default(),
+            open_transfer: RefCell::default(),
+            transfer_button,
+            transfer_finished: RefCell::default(),
         });
 
         list.set_factory(Some(&row_factory(Rc::downgrade(&panel), panel.detailed)));
@@ -383,6 +420,40 @@ impl FilePanel {
         }
     }
 
+    /// Show the "transfer tab" button, calling `f` when it is pressed.
+    pub fn connect_open_transfer(&self, f: impl Fn() + 'static) {
+        self.open_transfer.replace(Some(Box::new(f)));
+        self.transfer_button.set_visible(true);
+        if let Some(a) = self.action("open-transfer") {
+            a.set_enabled(self.fs.borrow().is_some());
+        }
+    }
+
+    /// Call `f` after every upload or download ends.
+    pub fn connect_transfer_finished(&self, f: impl Fn() + 'static) {
+        self.transfer_finished.borrow_mut().push(Box::new(f));
+    }
+
+    /// The folder being shown, if connected.
+    pub fn current_dir(&self) -> Option<String> {
+        if self.fs.borrow().is_some() {
+            self.cwd()
+        } else {
+            None
+        }
+    }
+
+    /// Download the selected items into the local folder `dir`. Returns
+    /// false when nothing is selected or the panel is not connected.
+    pub fn download_selected_into(self: &Rc<Self>, dir: PathBuf) -> bool {
+        let items = self.selected();
+        if items.is_empty() || self.fs.borrow().is_none() {
+            return false;
+        }
+        self.download(items, None, Some(dir));
+        true
+    }
+
     /// Called when the follow toggle is switched on.
     pub fn connect_follow_enabled(&self, f: impl Fn() + 'static) {
         self.follow.connect_toggled(move |b| {
@@ -405,9 +476,15 @@ impl FilePanel {
             "rename",
             "delete",
             "copy-path",
+            "open-transfer",
         ] {
             if let Some(a) = self.action(name) {
-                a.set_enabled(connected && (name != "cd-terminal" || self.cd_terminal.is_some()));
+                let available = match name {
+                    "cd-terminal" => self.cd_terminal.is_some(),
+                    "open-transfer" => self.open_transfer.borrow().is_some(),
+                    _ => true,
+                };
+                a.set_enabled(connected && available);
             }
         }
         self.path_entry.set_sensitive(connected);
@@ -694,6 +771,11 @@ impl FilePanel {
             p.root.clipboard().set_text(&text);
             p.toast("Path copied");
         });
+        add("open-transfer", |p| {
+            if let Some(f) = p.open_transfer.borrow().as_ref() {
+                f();
+            }
+        });
         add("reconnect", |p| {
             if let Some(f) = p.reconnect.borrow().as_ref() {
                 f();
@@ -854,7 +936,7 @@ impl FilePanel {
     }
 
     /// Upload local files and folders into the current folder.
-    fn upload(self: &Rc<Self>, paths: Vec<PathBuf>) {
+    pub fn upload(self: &Rc<Self>, paths: Vec<PathBuf>) {
         let Some(dir) = self.cwd() else { return };
         let label = match paths.as_slice() {
             [one] => format!("Uploading {}", file_name(one)),
@@ -979,6 +1061,9 @@ impl FilePanel {
             let Some(p) = weak.upgrade() else { return };
             p.transfer_task.replace(None);
             p.transfer.set_reveal_child(false);
+            for f in p.transfer_finished.borrow().iter() {
+                f();
+            }
             match result {
                 Ok(Ok(n)) => p.toast(&format!(
                     "{} {n} file{}",
@@ -1006,46 +1091,58 @@ impl FilePanel {
         select_to: Option<i32>,
         done: impl FnOnce(String) + 'static,
     ) {
-        let entry = gtk::Entry::builder()
-            .text(initial)
-            .activates_default(true)
-            .build();
-        let dialog = adw::AlertDialog::builder()
-            .heading(heading)
-            .extra_child(&entry)
-            .build();
-        dialog.add_responses(&[("cancel", "_Cancel"), ("ok", accept)]);
-        dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
-        dialog.set_default_response(Some("ok"));
-        dialog.set_close_response("cancel");
-        let d = dialog.clone();
-        entry.connect_changed(move |e| {
-            let t = e.text();
-            d.set_response_enabled("ok", valid_name(t.trim()));
-        });
-        dialog.set_response_enabled("ok", valid_name(initial));
-        let e = entry.clone();
-        dialog.choose(Some(&self.root), gio::Cancellable::NONE, move |response| {
-            if response == "ok" {
-                let text = e.text().trim().to_owned();
-                if valid_name(&text) {
-                    done(text);
-                }
-            }
-        });
-        entry.grab_focus();
-        if let Some(end) = select_to {
-            entry.select_region(0, end);
-        }
+        prompt_line(&self.root, heading, accept, initial, select_to, done);
     }
 }
 
-fn valid_name(name: &str) -> bool {
+/// Ask for a single line of text (a file name) in a dialog over `parent`.
+pub fn prompt_line(
+    parent: &impl IsA<gtk::Widget>,
+    heading: &str,
+    accept: &str,
+    initial: &str,
+    select_to: Option<i32>,
+    done: impl FnOnce(String) + 'static,
+) {
+    let entry = gtk::Entry::builder()
+        .text(initial)
+        .activates_default(true)
+        .build();
+    let dialog = adw::AlertDialog::builder()
+        .heading(heading)
+        .extra_child(&entry)
+        .build();
+    dialog.add_responses(&[("cancel", "_Cancel"), ("ok", accept)]);
+    dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("ok"));
+    dialog.set_close_response("cancel");
+    let d = dialog.clone();
+    entry.connect_changed(move |e| {
+        let t = e.text();
+        d.set_response_enabled("ok", valid_name(t.trim()));
+    });
+    dialog.set_response_enabled("ok", valid_name(initial));
+    let e = entry.clone();
+    dialog.choose(Some(parent), gio::Cancellable::NONE, move |response| {
+        if response == "ok" {
+            let text = e.text().trim().to_owned();
+            if valid_name(&text) {
+                done(text);
+            }
+        }
+    });
+    entry.grab_focus();
+    if let Some(end) = select_to {
+        entry.select_region(0, end);
+    }
+}
+
+pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".."
 }
 
 /// Top row of the panel.
-fn toolbar(follow: &gtk::ToggleButton, has_terminal: bool) -> gtk::Box {
+fn toolbar(follow: &gtk::ToggleButton, transfer: &gtk::Button, has_terminal: bool) -> gtk::Box {
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     bar.set_margin_start(6);
     bar.set_margin_end(6);
@@ -1087,6 +1184,7 @@ fn toolbar(follow: &gtk::ToggleButton, has_terminal: bool) -> gtk::Box {
         "New folder…",
         "panel.new-folder",
     ));
+    bar.append(transfer);
 
     let menu = gio::Menu::new();
     menu.append(Some("_Show hidden files"), Some("panel.show-hidden"));
@@ -1147,6 +1245,7 @@ fn row_factory(panel: Weak<FilePanel>, detailed: bool) -> gtk::SignalListItemFac
         let click = gtk::GestureClick::builder()
             .button(gdk::BUTTON_SECONDARY)
             .build();
+        let drag_panel = panel.clone();
         let weak_item = list_item.downgrade();
         let panel = panel.clone();
         click.connect_pressed(move |gesture, _, x, y| {
@@ -1166,6 +1265,36 @@ fn row_factory(panel: Weak<FilePanel>, detailed: bool) -> gtk::SignalListItemFac
             }
         });
         row.add_controller(click);
+
+        // Drag rows onto the local side of a transfer tab to download
+        // them: the selection if this row is in it, else just this row.
+        let drag = gtk::DragSource::new();
+        drag.set_actions(gdk::DragAction::COPY);
+        let weak_item = list_item.downgrade();
+        drag.connect_prepare(move |_, _, _| {
+            let (item, p) = (weak_item.upgrade()?, drag_panel.upgrade()?);
+            let pos = item.position();
+            if pos == gtk::INVALID_LIST_POSITION || p.fs.borrow().is_none() {
+                return None;
+            }
+            let items = if p.selection.is_selected(pos) {
+                p.selected()
+            } else {
+                vec![p.item(pos)?]
+            };
+            let data = glib::BoxedAnyObject::new(RemoteDrag {
+                panel: Rc::downgrade(&p),
+                items,
+            });
+            Some(gdk::ContentProvider::for_value(&data.to_value()))
+        });
+        let r = row.downgrade();
+        drag.connect_drag_begin(move |src, _| {
+            if let Some(row) = r.upgrade() {
+                src.set_icon(Some(&gtk::WidgetPaintable::new(Some(&row))), 0, 0);
+            }
+        });
+        row.add_controller(drag);
     });
     factory.connect_bind(|_, obj| {
         let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {

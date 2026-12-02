@@ -44,6 +44,13 @@ impl MainWindow {
                 .action_name("win.toggle-files")
                 .build(),
         );
+        header.pack_start(
+            &gtk::Button::builder()
+                .icon_name("view-dual-symbolic")
+                .tooltip_text("Open a side-by-side transfer tab: this computer ⇄ server")
+                .action_name("win.open-transfer")
+                .build(),
+        );
         content.add_top_bar(&header);
         content.add_top_bar(&tab_bar);
         content.set_content(Some(&tab_view));
@@ -113,6 +120,26 @@ impl MainWindow {
         let t = toggle.clone();
         tab_view.connect_selected_page_notify(move |tv| t.set_enabled(is_ssh(tv)));
         this.window.add_action(&toggle);
+
+        // Open a local/remote transfer tab for the current SSH, SFTP or
+        // FTP tab; disabled elsewhere.
+        let transfer = gio::SimpleAction::new("open-transfer", None);
+        let tv = tab_view.clone();
+        transfer.connect_activate(move |_, _| {
+            if let Some(page) = tv.selected_page() {
+                let _ = page.child().activate_action("tab.open-transfer", None);
+            }
+        });
+        let has_files = |tv: &adw::TabView| {
+            tv.selected_page().is_some_and(|p| {
+                let name = p.child().widget_name();
+                name == remote::SSH_PAGE_NAME || name == crate::files_tab::FILES_PAGE_NAME
+            })
+        };
+        transfer.set_enabled(has_files(&tab_view));
+        let t = transfer.clone();
+        tab_view.connect_selected_page_notify(move |tv| t.set_enabled(has_files(tv)));
+        this.window.add_action(&transfer);
 
         // The window holds the state for its lifetime.
         let keep = RefCell::new(Some(this.clone()));

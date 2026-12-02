@@ -15,6 +15,7 @@ use crate::file_panel::FilePanel;
 use crate::keyring;
 use crate::login::{self, LoginRequest};
 use crate::prompts::{self, Prompter, SecretRequest};
+use crate::transfer_tab::{Source, TransferLinks};
 
 /// Widget name of file-browser tab pages.
 pub const FILES_PAGE_NAME: &str = "files-session";
@@ -37,6 +38,9 @@ struct FilesTab {
     login_task: RefCell<Option<tokio::task::AbortHandle>>,
     /// Bumped on every (re)connect and on close, so stale results are ignored.
     generation: Cell<u64>,
+    tab_view: glib::WeakRef<adw::TabView>,
+    /// Side-by-side transfer tabs riding on this tab's connection.
+    transfers: TransferLinks,
 }
 
 pub fn open(tab_view: &adw::TabView, profile: SessionProfile, initial_secret: Option<String>) {
@@ -72,6 +76,26 @@ pub fn open(tab_view: &adw::TabView, profile: SessionProfile, initial_secret: Op
         live: RefCell::default(),
         login_task: RefCell::default(),
         generation: Cell::new(0),
+        tab_view: tab_view.downgrade(),
+        transfers: TransferLinks::default(),
+    });
+
+    // "Transfer tab": from the panel's toolbar or the window's header.
+    let actions = gtk::gio::SimpleActionGroup::new();
+    let transfer = gtk::gio::SimpleAction::new("open-transfer", None);
+    let weak = Rc::downgrade(&tab);
+    transfer.connect_activate(move |_, _| {
+        if let Some(tab) = weak.upgrade() {
+            tab.open_transfer();
+        }
+    });
+    actions.add_action(&transfer);
+    root.insert_action_group("tab", Some(&actions));
+    let weak = Rc::downgrade(&tab);
+    panel.connect_open_transfer(move || {
+        if let Some(tab) = weak.upgrade() {
+            tab.open_transfer();
+        }
     });
 
     let weak = Rc::downgrade(&tab);
@@ -184,6 +208,7 @@ impl FilesTab {
             tab.page.set_loading(false);
             match result {
                 Ok(Connected::Sftp(conn, fs)) => {
+                    tab.transfers.attach_all(&Source::Ssh(conn.clone()));
                     tab.live.replace(Some(Live::Ssh(conn)));
                     tab.panel.set_fs(Some(fs));
                     tab.panel.grab_focus();
@@ -191,6 +216,7 @@ impl FilesTab {
                 Ok(Connected::Ftp(fs)) => {
                     // A second login for uploads and downloads, made on
                     // first use, so browsing works during a transfer.
+                    tab.transfers.attach_all(&Source::Ftp(fs.clone()));
                     let transfers = Arc::new(fs.sibling());
                     tab.live
                         .replace(Some(Live::Ftp(fs.clone(), transfers.clone())));
@@ -231,8 +257,23 @@ impl FilesTab {
         self.page.set_needs_attention(true);
     }
 
+    /// Open a side-by-side local/remote transfer tab on this connection.
+    fn open_transfer(&self) {
+        let source = match self.live.borrow().as_ref() {
+            Some(Live::Ssh(conn)) => Source::Ssh(conn.clone()),
+            Some(Live::Ftp(fs, _)) => Source::Ftp(fs.clone()),
+            None => return,
+        };
+        let Some(tab_view) = self.tab_view.upgrade() else {
+            return;
+        };
+        self.transfers
+            .open(&tab_view, &self.profile, source, self.panel.current_dir());
+    }
+
     fn drop_connection(&self) {
         self.panel.set_fs(None);
+        self.transfers.detach_all();
         match self.live.take() {
             Some(Live::Ssh(conn)) => {
                 crate::runtime().spawn(async move {

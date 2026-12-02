@@ -34,6 +34,24 @@ TLS, scaled to the tab, with mouse and keyboard). See
   bar), Backspace parent folder, F2 rename, Delete delete, F5 refresh,
   Ctrl+H hidden files. Drag the divider to resize it.
 
+## Side-by-side transfer tab
+
+![Transfer tab: this computer on the left, the server on the right](docs/img/transfer-tab.png)
+
+For moving files between your PC and a server, open a transfer tab from any
+SSH, SFTP or FTP tab: the split-view button in the header bar, or the same
+button in the file panel's toolbar.
+
+* **Left** is this computer, **right** is the server (starting in the folder
+  the session tab was showing). It reuses the session's connection, so there
+  is no second login.
+* Drag files and folders from one side to the other, or select them and use
+  the arrow buttons in the middle (→ upload, ← download). Right-click on the
+  left side for Upload, Open, Rename, Move to Trash and Copy path.
+* The left side watches its folder, so downloads appear as they finish.
+* If the session disconnects, the transfer tab waits and picks the
+  connection up again when you reconnect.
+
 ## Planned features
 
 * SSH terminal with key auth (ed25519, ECDSA, RSA, encrypted keys, ssh-agent)
