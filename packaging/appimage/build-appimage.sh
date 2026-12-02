@@ -52,8 +52,10 @@ done
 install -Dm644 /usr/share/icons/hicolor/index.theme "$APPDIR/usr/share/icons/hicolor/index.theme"
 
 # App icon in extra sizes (linuxdeploy installs the main one).
-install -Dm644 "$PKG/icons/$APP_ID-128.png" "$APPDIR/usr/share/icons/hicolor/128x128/apps/$APP_ID.png"
-install -Dm644 "$PKG/icons/$APP_ID-256.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/$APP_ID.png"
+for s in 16 32 48 64 128 256 512; do
+    install -Dm644 "$PKG/icons/$APP_ID-$s.png" "$APPDIR/usr/share/icons/hicolor/${s}x${s}/apps/$APP_ID.png"
+done
+install -Dm644 "$PKG/icons/$APP_ID-symbolic.svg" "$APPDIR/usr/share/icons/hicolor/symbolic/apps/$APP_ID-symbolic.svg"
 install -Dm644 "$PKG/$APP_ID.metainfo.xml" "$APPDIR/usr/share/metainfo/$APP_ID.appdata.xml"
 
 export DEPLOY_GTK_VERSION=4

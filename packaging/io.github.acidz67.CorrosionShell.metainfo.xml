@@ -14,6 +14,7 @@
   <developer id="io.github.acidz67">
     <name>acidz67</name>
   </developer>
+  <icon type="stock">io.github.acidz67.CorrosionShell</icon>
   <launchable type="desktop-id">io.github.acidz67.CorrosionShell.desktop</launchable>
   <provides>
     <binary>corrosionshell</binary>
