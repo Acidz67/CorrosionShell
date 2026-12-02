@@ -3,11 +3,12 @@
 An SSH, SFTP, FTP/FTPS and RDP client for Linux, written in Rust with GTK4.
 Runs on x86_64 and aarch64.
 
-![Scaffold screenshot](docs/img/scaffold.png)
+![SSH session in a tab](docs/img/ssh-session.png)
 
-**Status: early scaffold.** The window, tabs, saved-sessions sidebar, local
-terminal and editor widgets run. SSH shell, SFTP and FTP backends compile
-and are being wired into the UI; RDP is a stub. See
+**Status: SSH terminal works.** You can save servers, log in over SSH in
+tabs with a password, a private key (encrypted or not), ssh-agent or
+keyboard-interactive / 2FA, and reconnect a dropped session. SFTP and FTP
+backends compile but have no file browser UI yet; RDP is a stub. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and milestones.
 
 ## Planned features
@@ -49,21 +50,28 @@ Then:
 cargo run -p corrosionshell
 ```
 
-Saved sessions live in `~/.config/corrosionshell/sessions.toml`. Until the
-connection dialog lands you can add one by hand:
+## Using it
 
-```toml
-[[session]]
-id = "8b7c3e5e-2f0b-4b8e-9d4a-0d1f8f2b9a11"
-name = "Prod web"
-protocol = "ssh"          # ssh | sftp | ftp | ftps | rdp
-host = "web01.example.com"
-port = 22
-username = "deploy"
-auth = { kind = "public_key", key_path = "/home/me/.ssh/id_ed25519" }
-```
+* **New connection:** the **+** button in the sidebar, or **Ctrl+N**. Fill in
+  host, username and the login method, then **Connect** (saves and opens a
+  tab) or **Save**. Leave the folder empty or type e.g. `Work/Prod` to group
+  sessions in the sidebar.
+* **Connect to a saved session:** click it in the sidebar. The **⋮** menu on
+  each row has Edit, Duplicate and Delete.
+* **Passwords and key passphrases** are asked for when needed. Tick
+  *Remember in keyring* to store them in GNOME Keyring / KWallet (Secret
+  Service); they are never written to the sessions file.
+* **Host keys** are checked against `~/.ssh/known_hosts`, shared with
+  OpenSSH. A server you have not seen before shows its fingerprint and asks
+  before trusting it. A *changed* key is always refused, with the
+  `ssh-keygen -R` command to run if the change is expected.
+* **Copy / paste** in terminals: Ctrl+Shift+C / Ctrl+Shift+V.
+* When a session ends, a banner offers **Reconnect** in the same tab.
 
-The host must already be in `~/.ssh/known_hosts` (connect once with `ssh`).
+![Unknown host key prompt](docs/img/host-key.png)
+
+Saved sessions live in `~/.config/corrosionshell/sessions.toml` (no
+secrets in it), so you can also edit or back it up by hand.
 
 ## Layout
 

@@ -1,66 +1,266 @@
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
 use adw::prelude::*;
 use corrosion_core::SessionProfile;
-use corrosion_store::ProfileStore;
+use corrosion_store::{ProfileStore, SecretKind};
+use gtk::{gio, glib};
 use tracing::warn;
+use uuid::Uuid;
 
-use crate::{editor, remote, sidebar, terminal};
+use crate::connection_dialog::{self, DialogResult};
+use crate::sidebar::{Sidebar, SidebarAction};
+use crate::{editor, keyring, remote, terminal};
 
-/// Build the main window: saved-sessions sidebar on the left, tabbed
-/// sessions on the right.
+/// Main window state: saved sessions on the left, tabbed sessions on the right.
+pub struct MainWindow {
+    window: adw::ApplicationWindow,
+    tab_view: adw::TabView,
+    toasts: adw::ToastOverlay,
+    store: RefCell<ProfileStore>,
+    sidebar: Sidebar,
+}
+
 pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
-    let tab_view = adw::TabView::new();
-    let tab_bar = adw::TabBar::builder()
-        .view(&tab_view)
-        .autohide(false)
-        .build();
+    let main = MainWindow::new(app);
+    main.window.clone()
+}
 
-    let header = adw::HeaderBar::new();
-    header.pack_start(&new_tab_menu(&tab_view));
+impl MainWindow {
+    fn new(app: &adw::Application) -> Rc<Self> {
+        let tab_view = adw::TabView::new();
+        let tab_bar = adw::TabBar::builder()
+            .view(&tab_view)
+            .autohide(false)
+            .build();
 
-    let content = adw::ToolbarView::new();
-    content.add_top_bar(&header);
-    content.add_top_bar(&tab_bar);
-    content.set_content(Some(&tab_view));
+        let content = adw::ToolbarView::new();
+        let header = adw::HeaderBar::new();
+        header.pack_start(&new_tab_menu(&tab_view));
+        content.add_top_bar(&header);
+        content.add_top_bar(&tab_bar);
+        content.set_content(Some(&tab_view));
 
-    let store = ProfileStore::default_path()
-        .and_then(ProfileStore::load)
-        .unwrap_or_else(|e| {
-            warn!("could not load saved sessions: {e}");
-            ProfileStore::load(std::env::temp_dir().join("corrosionshell-sessions.toml"))
-                .expect("empty store")
+        let (store, load_error) = load_store();
+
+        let this = Rc::new_cyclic(|weak: &Weak<MainWindow>| {
+            let w = weak.clone();
+            let sidebar = Sidebar::new(move |action| {
+                if let Some(main) = w.upgrade() {
+                    main.on_sidebar(action);
+                }
+            });
+            let split = adw::OverlaySplitView::builder()
+                .sidebar(sidebar.widget())
+                .content(&content)
+                .min_sidebar_width(240.0)
+                .max_sidebar_width(320.0)
+                .sidebar_width_fraction(0.22)
+                .build();
+            let toasts = adw::ToastOverlay::new();
+            toasts.set_child(Some(&split));
+            let window = adw::ApplicationWindow::builder()
+                .application(app)
+                .title("CorrosionShell")
+                .default_width(1200)
+                .default_height(760)
+                .content(&toasts)
+                .build();
+            MainWindow {
+                window,
+                tab_view: tab_view.clone(),
+                toasts,
+                store: RefCell::new(store),
+                sidebar,
+            }
         });
 
-    let tabs = tab_view.clone();
-    let sidebar = sidebar::build(store.profiles(), move |profile: &SessionProfile| {
-        remote::open_session(&tabs, profile.clone());
-    });
+        this.refresh_sidebar();
+        if let Some(e) = load_error {
+            this.toast(&e);
+        }
 
-    let split = adw::OverlaySplitView::builder()
-        .sidebar(&sidebar)
-        .content(&content)
-        .min_sidebar_width(240.0)
-        .max_sidebar_width(320.0)
-        .sidebar_width_fraction(0.22)
-        .build();
+        let action = gio::SimpleAction::new("new-connection", None);
+        let w = Rc::downgrade(&this);
+        action.connect_activate(move |_, _| {
+            if let Some(main) = w.upgrade() {
+                main.edit(None);
+            }
+        });
+        this.window.add_action(&action);
+        app.set_accels_for_action("win.new-connection", &["<Control>n"]);
 
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title("CorrosionShell")
-        .default_width(1200)
-        .default_height(760)
-        .content(&split)
-        .build();
+        // The window holds the state for its lifetime.
+        let keep = RefCell::new(Some(this.clone()));
+        this.window.connect_destroy(move |_| {
+            keep.borrow_mut().take();
+        });
 
-    // Start with a local shell so the window is never empty.
-    terminal::open_local(&tab_view);
-    window
+        // Start with a local shell so the window is never empty.
+        terminal::open_local(&tab_view);
+        this
+    }
+
+    fn toast(&self, text: &str) {
+        self.toasts.add_toast(adw::Toast::new(text));
+    }
+
+    fn refresh_sidebar(&self) {
+        self.sidebar.set_profiles(self.store.borrow().profiles());
+    }
+
+    fn profile(&self, id: Uuid) -> Option<SessionProfile> {
+        self.store.borrow().get(id).cloned()
+    }
+
+    fn persist(&self) {
+        if let Err(e) = self.store.borrow().save() {
+            warn!("could not save sessions: {e}");
+            self.toast(&format!("Could not save sessions: {e}"));
+        }
+        self.refresh_sidebar();
+    }
+
+    fn on_sidebar(self: &Rc<Self>, action: SidebarAction) {
+        match action {
+            SidebarAction::New => self.edit(None),
+            SidebarAction::Open(id) => {
+                if let Some(p) = self.profile(id) {
+                    remote::open_session(&self.tab_view, p, None);
+                }
+            }
+            SidebarAction::Edit(id) => {
+                if let Some(p) = self.profile(id) {
+                    self.edit(Some(p));
+                }
+            }
+            SidebarAction::Duplicate(id) => {
+                if let Some(mut p) = self.profile(id) {
+                    p.id = Uuid::new_v4();
+                    p.name = format!("{} (copy)", p.name);
+                    self.store.borrow_mut().upsert(p);
+                    self.persist();
+                }
+            }
+            SidebarAction::Delete(id) => self.confirm_delete(id),
+        }
+    }
+
+    fn edit(self: &Rc<Self>, existing: Option<SessionProfile>) {
+        let w = Rc::downgrade(self);
+        connection_dialog::show(&self.window, existing, move |result| {
+            if let Some(main) = w.upgrade() {
+                main.dialog_done(result);
+            }
+        });
+    }
+
+    fn dialog_done(self: &Rc<Self>, result: DialogResult) {
+        let DialogResult {
+            profile,
+            secret,
+            connect,
+        } = result;
+        self.store.borrow_mut().upsert(profile.clone());
+        self.persist();
+
+        if let Some(secret) = secret.clone() {
+            let kind = match profile.auth {
+                corrosion_core::AuthMethod::PublicKey { .. } => SecretKind::KeyPassphrase,
+                _ => SecretKind::Password,
+            };
+            let label = format!(
+                "CorrosionShell {} for {}@{}",
+                if kind == SecretKind::Password {
+                    "password"
+                } else {
+                    "key passphrase"
+                },
+                profile.username,
+                profile.host
+            );
+            let id = profile.id;
+            let w = Rc::downgrade(self);
+            glib::spawn_future_local(async move {
+                let task = crate::runtime()
+                    .spawn(async move { keyring::set(id, kind, &label, &secret).await });
+                let stored = task.await.unwrap_or(false);
+                if !stored && let Some(main) = w.upgrade() {
+                    main.toast("No keyring available: the password was not saved");
+                }
+            });
+        }
+
+        if connect {
+            remote::open_session(&self.tab_view, profile, secret);
+        }
+    }
+
+    fn confirm_delete(self: &Rc<Self>, id: Uuid) {
+        let Some(p) = self.profile(id) else { return };
+        let dialog = adw::AlertDialog::builder()
+            .heading(format!("Delete “{}”?", p.name))
+            .body("The saved session and any password stored for it in the keyring are removed. Open tabs stay connected.")
+            .build();
+        dialog.add_responses(&[("cancel", "_Cancel"), ("delete", "_Delete")]);
+        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        dialog.set_close_response("cancel");
+        let w = Rc::downgrade(self);
+        dialog.choose(
+            Some(&self.window),
+            gio::Cancellable::NONE,
+            move |response| {
+                let Some(main) = w.upgrade() else { return };
+                if response != "delete" {
+                    return;
+                }
+                main.store.borrow_mut().remove(id);
+                main.persist();
+                crate::runtime().spawn(keyring::delete_all(id));
+            },
+        );
+    }
+}
+
+fn load_store() -> (ProfileStore, Option<String>) {
+    let path = match ProfileStore::default_path() {
+        Ok(p) => p,
+        Err(e) => {
+            let tmp = std::env::temp_dir().join("corrosionshell-sessions.toml");
+            return (
+                ProfileStore::load(&tmp).unwrap_or_else(|_| ProfileStore::empty(tmp)),
+                Some(format!("{e}; sessions will not be kept")),
+            );
+        }
+    };
+    match ProfileStore::load(&path) {
+        Ok(store) => (store, None),
+        Err(e) => {
+            // Never overwrite a file we could not read: save elsewhere.
+            warn!("could not load saved sessions: {e}");
+            let fallback = path.with_extension("recovered.toml");
+            (
+                ProfileStore::empty(fallback.clone()),
+                Some(format!(
+                    "Could not read {}: {e}. New sessions are saved to {}.",
+                    path.display(),
+                    fallback.display()
+                )),
+            )
+        }
+    }
 }
 
 fn new_tab_menu(tab_view: &adw::TabView) -> gtk::MenuButton {
     let popover = gtk::Popover::new();
     let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
 
-    let local = gtk::Button::with_label("Local terminal");
+    let new_conn = gtk::Button::with_mnemonic("_New connection…");
+    new_conn.set_action_name(Some("win.new-connection"));
+    let pop = popover.clone();
+    new_conn.connect_clicked(move |_| pop.popdown());
+
+    let local = gtk::Button::with_mnemonic("_Local terminal");
     let tv = tab_view.clone();
     let pop = popover.clone();
     local.connect_clicked(move |_| {
@@ -68,7 +268,7 @@ fn new_tab_menu(tab_view: &adw::TabView) -> gtk::MenuButton {
         pop.popdown();
     });
 
-    let scratch = gtk::Button::with_label("Scratch editor");
+    let scratch = gtk::Button::with_mnemonic("_Scratch editor");
     let tv = tab_view.clone();
     let pop = popover.clone();
     scratch.connect_clicked(move |_| {
@@ -76,8 +276,11 @@ fn new_tab_menu(tab_view: &adw::TabView) -> gtk::MenuButton {
         pop.popdown();
     });
 
-    for b in [&local, &scratch] {
+    for b in [&new_conn, &local, &scratch] {
         b.add_css_class("flat");
+        if let Some(label) = b.child().and_downcast::<gtk::Label>() {
+            label.set_xalign(0.0);
+        }
         list.append(b);
     }
     popover.set_child(Some(&list));

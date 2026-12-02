@@ -1,30 +1,61 @@
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use corrosion_core::{Error, Result};
-use russh::client;
+use russh::client::{self, KeyboardInteractiveAuthResponse};
 use russh::keys::{self, PrivateKeyWithHashAlg};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::auth::Credentials;
+use crate::auth::{AuthOutcome, KbdInteractiveResponder, KbdPrompt, LoadedKey, methods};
+use crate::hostkey::{self, HostKeyInfo, HostKeyStatus, HostKeyVerifier};
 use crate::sftp::SftpFs;
 use crate::shell::{ShellChannel, ShellEvent};
 
-/// What to do with the server's host key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostKeyPolicy {
-    /// Accept only keys already in `~/.ssh/known_hosts`.
-    Strict,
-    /// Accept and record unknown keys, reject changed keys (OpenSSH
-    /// `accept-new`). The UI should ask the user before choosing this.
-    AcceptNew,
+/// Where to connect and which `known_hosts` file to trust.
+#[derive(Debug, Clone)]
+pub struct ConnectOptions {
+    pub host: String,
+    pub port: u16,
+    /// Defaults to `~/.ssh/known_hosts`.
+    pub known_hosts: Option<PathBuf>,
+    pub connect_timeout: Duration,
+}
+
+impl ConnectOptions {
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            known_hosts: None,
+            connect_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Why the handler rejected a key; read back after `connect` fails so the
+/// error tells the user what happened.
+#[derive(Debug, Clone)]
+enum Rejection {
+    Changed { fingerprint: String, line: usize },
+    Declined,
+    Certificate,
 }
 
 struct Handler {
     host: String,
     port: u16,
-    policy: HostKeyPolicy,
+    known_hosts: PathBuf,
+    verifier: Arc<dyn HostKeyVerifier>,
+    rejection: Arc<Mutex<Option<Rejection>>>,
+}
+
+impl Handler {
+    fn reject(&self, r: Rejection) -> bool {
+        *self.rejection.lock().unwrap() = Some(r);
+        false
+    }
 }
 
 impl client::Handler for Handler {
@@ -39,90 +70,262 @@ impl client::Handler for Handler {
             keys::PublicKeyOrCertificate::Certificate(_) => {
                 // TODO(milestone 2): honour `@cert-authority` lines.
                 warn!("host certificates are not supported yet; rejecting");
-                return Ok(false);
+                return Ok(self.reject(Rejection::Certificate));
             }
         };
-        match keys::check_known_hosts(&self.host, self.port, key) {
-            Ok(true) => Ok(true),
-            Ok(false) if self.policy == HostKeyPolicy::AcceptNew => {
-                if let Err(e) = keys::known_hosts::learn_known_hosts(&self.host, self.port, key) {
+        let fingerprint = hostkey::fingerprint(key);
+        match hostkey::check(&self.host, self.port, key, &self.known_hosts) {
+            HostKeyStatus::Known => {
+                debug!("host key for {} is known ({fingerprint})", self.host);
+                Ok(true)
+            }
+            HostKeyStatus::Changed { line } => {
+                warn!("HOST KEY CHANGED for {}: {fingerprint}", self.host);
+                Ok(self.reject(Rejection::Changed { fingerprint, line }))
+            }
+            HostKeyStatus::Unknown => {
+                let info = HostKeyInfo {
+                    host: self.host.clone(),
+                    port: self.port,
+                    algorithm: key.algorithm().to_string(),
+                    fingerprint,
+                    known_hosts: self.known_hosts.clone(),
+                };
+                if !self.verifier.confirm_unknown_key(&info).await {
+                    return Ok(self.reject(Rejection::Declined));
+                }
+                if let Err(e) = hostkey::learn(&self.host, self.port, key, &self.known_hosts) {
+                    // Still connect: the user said yes. They will be asked again next time.
                     warn!("could not record host key: {e}");
                 }
                 Ok(true)
-            }
-            Ok(false) => Ok(false),
-            // A *changed* key surfaces as an error: always reject.
-            Err(e) => {
-                warn!("host key check failed for {}: {e}", self.host);
-                Ok(false)
             }
         }
     }
 }
 
-/// An authenticated SSH connection that can host several channels.
+/// An SSH connection that can host several channels. After
+/// [`connect`](Self::connect) it must be authenticated with one of the
+/// `auth_*` methods before opening channels.
 pub struct SshConnection {
     handle: client::Handle<Handler>,
     host: String,
+    authenticated: bool,
 }
 
 impl SshConnection {
+    /// Open the TCP connection, run the key exchange and verify the host key.
+    /// Unknown keys are passed to `verifier`; changed keys are always rejected.
     pub async fn connect(
-        host: &str,
-        port: u16,
-        user: &str,
-        credentials: Credentials,
-        policy: HostKeyPolicy,
+        opts: &ConnectOptions,
+        verifier: Arc<dyn HostKeyVerifier>,
     ) -> Result<Self> {
         let config = Arc::new(client::Config {
             inactivity_timeout: None,
             keepalive_interval: Some(Duration::from_secs(30)),
+            keepalive_max: 3,
             ..Default::default()
         });
+        let known_hosts = opts
+            .known_hosts
+            .clone()
+            .or_else(hostkey::default_known_hosts)
+            .ok_or_else(|| Error::Connect("no home directory for known_hosts".into()))?;
+        let rejection = Arc::new(Mutex::new(None));
         let handler = Handler {
-            host: host.to_owned(),
-            port,
-            policy,
+            host: opts.host.clone(),
+            port: opts.port,
+            known_hosts: known_hosts.clone(),
+            verifier,
+            rejection: rejection.clone(),
         };
-        let mut handle = client::connect(config, (host, port), handler)
+
+        let host = opts.host.clone();
+        let tcp = tokio::time::timeout(
+            opts.connect_timeout,
+            tokio::net::TcpStream::connect((host.as_str(), opts.port)),
+        )
+        .await
+        .map_err(|_| Error::Connect(format!("timed out connecting to {host}:{}", opts.port)))?
+        .map_err(|e| Error::Connect(format!("{host}:{}: {e}", opts.port)))?;
+        let _ = tcp.set_nodelay(true);
+
+        let handle = client::connect_stream(config, tcp, handler)
             .await
-            .map_err(|e| match e {
-                russh::Error::UnknownKey => Error::HostKeyRejected {
-                    host: host.to_owned(),
-                },
-                other => Error::Connect(other.to_string()),
+            .map_err(|e| {
+                let rejected = rejection.lock().unwrap().take();
+                match (e, rejected) {
+                    (_, Some(Rejection::Changed { fingerprint, line })) => Error::HostKeyChanged {
+                        host: host.clone(),
+                        fingerprint,
+                        known_hosts: known_hosts.display().to_string(),
+                        line,
+                    },
+                    (_, Some(Rejection::Declined)) => Error::Cancelled,
+                    (_, Some(Rejection::Certificate)) | (russh::Error::UnknownKey, None) => {
+                        Error::HostKeyRejected { host: host.clone() }
+                    }
+                    (other, None) => Error::Connect(other.to_string()),
+                }
             })?;
-        debug!("connected to {host}:{port}, authenticating as {user}");
-
-        let result = match credentials {
-            Credentials::Password(pw) => handle.authenticate_password(user, pw).await,
-            Credentials::PrivateKey { path, passphrase } => {
-                let key = keys::load_secret_key(&path, passphrase.as_deref())
-                    .map_err(|e| Error::Protocol(format!("cannot load {}: {e}", path.display())))?;
-                let hash = handle
-                    .best_supported_rsa_hash()
-                    .await
-                    .map_err(proto)?
-                    .flatten();
-                handle
-                    .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-                    .await
-            }
-            Credentials::None => handle.authenticate_none(user).await,
-        }
-        .map_err(proto)?;
-
-        if !result.success() {
-            return Err(Error::AuthFailed);
-        }
+        debug!("connected to {host}:{}", opts.port);
         Ok(Self {
             handle,
-            host: host.to_owned(),
+            host,
+            authenticated: false,
         })
     }
 
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated
+    }
+
+    fn record(&mut self, outcome: AuthOutcome) -> AuthOutcome {
+        self.authenticated |= outcome.success();
+        outcome
+    }
+
+    /// `none` auth. Mostly useful to learn which methods the server offers.
+    pub async fn auth_none(&mut self, user: &str) -> Result<AuthOutcome> {
+        let r = self.handle.authenticate_none(user).await.map_err(proto)?;
+        Ok(self.record(AuthOutcome::from_russh(r)))
+    }
+
+    pub async fn auth_password(&mut self, user: &str, password: &str) -> Result<AuthOutcome> {
+        let r = self
+            .handle
+            .authenticate_password(user, password)
+            .await
+            .map_err(proto)?;
+        Ok(self.record(AuthOutcome::from_russh(r)))
+    }
+
+    pub async fn auth_key(&mut self, user: &str, key: &LoadedKey) -> Result<AuthOutcome> {
+        let hash = self
+            .handle
+            .best_supported_rsa_hash()
+            .await
+            .map_err(proto)?
+            .flatten();
+        let r = self
+            .handle
+            .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key.key.clone(), hash))
+            .await
+            .map_err(proto)?;
+        Ok(self.record(AuthOutcome::from_russh(r)))
+    }
+
+    /// Try every identity held by the ssh-agent at `$SSH_AUTH_SOCK`.
+    pub async fn auth_agent(&mut self, user: &str) -> Result<AuthOutcome> {
+        let mut agent = keys::agent::client::AgentClient::connect_env()
+            .await
+            .map_err(|e| Error::Connect(format!("cannot reach ssh-agent: {e}")))?;
+        let identities = agent
+            .request_identities()
+            .await
+            .map_err(|e| Error::Protocol(format!("ssh-agent: {e}")))?;
+        if identities.is_empty() {
+            return Err(Error::Protocol("ssh-agent holds no keys".into()));
+        }
+        let hash = self
+            .handle
+            .best_supported_rsa_hash()
+            .await
+            .map_err(proto)?
+            .flatten();
+        let mut last = AuthOutcome::Failure {
+            remaining: Vec::new(),
+            partial: false,
+        };
+        for id in identities {
+            let keys::agent::AgentIdentity::PublicKey { key, comment } = id else {
+                continue;
+            };
+            debug!("trying agent key {comment}");
+            match self
+                .handle
+                .authenticate_publickey_with(user, key, hash, &mut agent)
+                .await
+            {
+                Ok(r) => {
+                    last = AuthOutcome::from_russh(r);
+                    if last.success() {
+                        break;
+                    }
+                }
+                Err(e) => warn!("agent key {comment} failed: {e}"),
+            }
+        }
+        Ok(self.record(last))
+    }
+
+    /// Run keyboard-interactive auth, asking `responder` for each round.
+    /// Returns [`Error::Cancelled`] if the responder gives up.
+    pub async fn auth_keyboard_interactive(
+        &mut self,
+        user: &str,
+        responder: &dyn KbdInteractiveResponder,
+    ) -> Result<AuthOutcome> {
+        let mut reply = self
+            .handle
+            .authenticate_keyboard_interactive_start(user, None)
+            .await
+            .map_err(proto)?;
+        loop {
+            match reply {
+                KeyboardInteractiveAuthResponse::Success => {
+                    return Ok(self.record(AuthOutcome::Success));
+                }
+                KeyboardInteractiveAuthResponse::Failure {
+                    remaining_methods,
+                    partial_success,
+                } => {
+                    return Ok(AuthOutcome::Failure {
+                        remaining: methods(&remaining_methods),
+                        partial: partial_success,
+                    });
+                }
+                KeyboardInteractiveAuthResponse::InfoRequest {
+                    name,
+                    instructions,
+                    prompts,
+                } => {
+                    let answers = if prompts.is_empty() {
+                        // Servers may send empty rounds; just acknowledge.
+                        Vec::new()
+                    } else {
+                        let prompts: Vec<KbdPrompt> = prompts
+                            .into_iter()
+                            .map(|p| KbdPrompt {
+                                prompt: p.prompt,
+                                echo: p.echo,
+                            })
+                            .collect();
+                        responder
+                            .respond(&name, &instructions, &prompts)
+                            .await
+                            .ok_or(Error::Cancelled)?
+                    };
+                    reply = self
+                        .handle
+                        .authenticate_keyboard_interactive_respond(answers)
+                        .await
+                        .map_err(proto)?;
+                }
+            }
+        }
+    }
+
+    fn ensure_authenticated(&self) -> Result<()> {
+        if self.authenticated {
+            Ok(())
+        } else {
+            Err(Error::AuthFailed)
+        }
     }
 
     /// Open an interactive shell with a PTY of the given size.
@@ -131,6 +334,7 @@ impl SshConnection {
         cols: u32,
         rows: u32,
     ) -> Result<(ShellChannel, mpsc::UnboundedReceiver<ShellEvent>)> {
+        self.ensure_authenticated()?;
         let channel = self.handle.channel_open_session().await.map_err(proto)?;
         channel
             .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
@@ -142,6 +346,7 @@ impl SshConnection {
 
     /// Open the SFTP subsystem for the file browser.
     pub async fn open_sftp(&self) -> Result<SftpFs> {
+        self.ensure_authenticated()?;
         let channel = self.handle.channel_open_session().await.map_err(proto)?;
         channel
             .request_subsystem(true, "sftp")

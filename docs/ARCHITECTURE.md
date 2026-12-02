@@ -112,8 +112,30 @@ reused by a future CLI.
 * Private keys stay where they are on disk (`~/.ssh/...`); we store the path
   only. ssh-agent is supported so keys never need to be read by us at all.
 * Host keys are checked against `~/.ssh/known_hosts` (shared with OpenSSH).
-  Unknown keys will prompt with the fingerprint; changed keys are always
-  rejected with a clear warning.
+  Unknown keys prompt with the SHA256 fingerprint and are appended in
+  OpenSSH format once accepted; changed keys are always rejected with a
+  clear warning and the `ssh-keygen -R` command to clear the old entry.
+
+### Login flow
+
+`corrosion-ssh` splits a login in two so a wrong password can be retried
+on the same TCP connection: `SshConnection::connect` (key exchange plus
+host key check through a `HostKeyVerifier`), then `auth_password`,
+`auth_key`, `auth_agent`, `auth_keyboard_interactive` or `auth_none`, each
+returning an `AuthOutcome` with the methods the server still accepts.
+
+The app's `login` module runs that sequence on tokio. For a password or
+key passphrase it tries, in order: what was typed in the connection
+dialog, the keyring, then a prompt (three tries). Secrets typed at a prompt
+are stored only after they worked and only if "Remember" is ticked. If the
+profile's method is rejected, it falls back to keyboard-interactive and
+then password when the server offers them, which also covers servers that
+want a second factor after a key.
+
+Prompts are shown by a `Prompter`: the tokio side sends a request over a
+channel to a future on the GTK main loop, which shows an `AdwAlertDialog`
+and answers over a oneshot channel. If the tab is closed mid-login, the
+login task is aborted and the connection dropped.
 * Never log secrets: `Credentials` has a redacting `Debug` impl.
 
 ## 6. UI structure
@@ -155,10 +177,12 @@ drawn by a custom widget; keyboard and pointer events are translated with
 
 ## 8. Milestones
 
-1. **SSH terminal (usable daily).** Connection dialog (new/edit/delete
-   profile), password prompt, unknown-host-key prompt, ssh-agent and
-   keyboard-interactive auth, terminal settings (font, palette, scrollback),
-   copy/paste, find, reconnect.
+1. **SSH terminal (usable daily).** Done: connection dialog
+   (new/edit/duplicate/delete profile, folders), password and key
+   passphrase prompts with "remember in keyring", unknown-host-key prompt
+   and changed-key refusal, ssh-agent and keyboard-interactive auth with
+   OpenSSH-style fallback, copy/paste, reconnect banner. Still to do:
+   terminal settings (font, palette, scrollback), find in terminal.
 2. **File browser.** SFTP pane in SSH tabs and standalone SFTP tabs; FTP/FTPS
    tabs; transfer queue; open-in-editor with save-back; host certificates.
 3. **RDP.** IronRDP connection loop, framebuffer widget, input, clipboard,

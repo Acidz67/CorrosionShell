@@ -5,7 +5,11 @@
 //! the UI over `async-channel`s that are awaited with
 //! `glib::spawn_future_local`, so widgets are only touched on the main thread.
 
+mod connection_dialog;
 mod editor;
+mod keyring;
+mod login;
+mod prompts;
 mod remote;
 mod sidebar;
 mod terminal;
