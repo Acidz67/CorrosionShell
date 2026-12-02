@@ -7,9 +7,31 @@ Runs on x86_64 and aarch64.
 
 **Status: SSH terminal works.** You can save servers, log in over SSH in
 tabs with a password, a private key (encrypted or not), ssh-agent or
-keyboard-interactive / 2FA, and reconnect a dropped session. SFTP and FTP
-backends compile but have no file browser UI yet; RDP is a stub. See
+keyboard-interactive / 2FA, and reconnect a dropped session. Each SSH tab
+has a remote file panel on the left (SFTP over the same login) that follows
+the terminal's folder; see below. Standalone SFTP/FTP tabs are not wired up
+yet; RDP is a stub. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and milestones.
+
+## Remote file panel in SSH tabs
+
+![File panel beside an SSH terminal](docs/img/ssh-file-panel.png)
+
+* Opens over SFTP on the tab's own connection: no second login.
+* **Follows the terminal**: `cd` in the shell and the panel moves with you.
+  Toggle with the target button. Works on Linux servers that accept `LC_*`
+  variables (the OpenSSH default on Fedora, Debian, Ubuntu); shells that
+  report their folder (OSC 7) are followed on any server.
+* Double-click a folder to open it, a text file to edit it in a tab (Ctrl+S
+  uploads it back).
+* Upload with the toolbar button or by dragging files and folders from your
+  file manager onto the panel. Download, rename, delete (folders
+  recursively), new folder, copy path, "Open terminal here" from the
+  right-click menu. Transfers stream with a progress bar and can be
+  cancelled.
+* Keys: Ctrl+Shift+E show/hide the panel (or the folder button in the header
+  bar), Backspace parent folder, F2 rename, Delete delete, F5 refresh,
+  Ctrl+H hidden files. Drag the divider to resize it.
 
 ## Planned features
 

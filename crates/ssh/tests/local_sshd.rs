@@ -98,6 +98,7 @@ fn start_server() -> Option<Server> {
          StrictModes no\n\
          PermitRootLogin prohibit-password\n\
          Subsystem sftp internal-sftp\n\
+         AcceptEnv LANG LC_*\n\
          LogLevel ERROR\n",
         dir = dir.display()
     );
@@ -215,6 +216,33 @@ async fn login_shell_and_sftp_against_local_sshd() {
         eprintln!("skipping the PTY shell check: sshd is not running as root");
     }
 
+    // exec on its own channel.
+    let out = conn.exec("echo exec-$((6*7))").await.unwrap();
+    assert_eq!(out.status, Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "exec-42");
+
+    // The file panel follows the terminal by finding the tagged shell.
+    if running_as_root() {
+        let tag = "test-tag-1234";
+        let (shell, _events) = conn.open_tagged_shell(80, 24, tag).await.unwrap();
+        let target = server.dir.display().to_string();
+        shell.write(format!("cd '{target}'\n").into_bytes());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let cwd = conn.shell_cwd(tag).await.unwrap();
+            if cwd.as_deref() == Some(target.as_str()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shell cwd never became {target}: {cwd:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(conn.shell_cwd("unknown-tag").await.unwrap(), None);
+        shell.close();
+    }
+
     // SFTP on the same connection.
     let fs = conn.open_sftp().await.unwrap();
     let home = fs.home_dir().await.unwrap();
@@ -222,6 +250,26 @@ async fn login_shell_and_sftp_against_local_sshd() {
     let path = format!("{}/sftp-roundtrip.txt", server.dir.display());
     fs.write_file(&path, b"hello").await.unwrap();
     assert_eq!(fs.read_file(&path).await.unwrap(), b"hello");
+    assert!(fs.is_dir(&server.dir.display().to_string()).await.unwrap());
+    assert!(!fs.is_dir(&path).await.unwrap());
+
+    // Streamed transfers, larger than one chunk.
+    let big: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+    let local_src = server.dir.join("big-src.bin");
+    let local_dst = server.dir.join("big-dst.bin");
+    std::fs::write(&local_src, &big).unwrap();
+    let remote_big = format!("{}/big-remote.bin", server.dir.display());
+    let seen = Arc::new(AtomicUsize::new(0));
+    let s2 = seen.clone();
+    let progress = move |n: u64| s2.store(n as usize, Ordering::SeqCst);
+    assert_eq!(
+        fs.upload(&local_src, &remote_big, &progress).await.unwrap(),
+        big.len() as u64
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), big.len());
+    assert_eq!(fs.size(&remote_big).await.unwrap(), big.len() as u64);
+    fs.download(&remote_big, &local_dst, &|_| {}).await.unwrap();
+    assert_eq!(std::fs::read(&local_dst).unwrap(), big);
     conn.disconnect().await.unwrap();
 
     // 3. Known key: connects without asking.

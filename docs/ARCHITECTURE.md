@@ -148,13 +148,24 @@ AdwApplicationWindow
         ├── header bar (new tab menu, connect, settings)
         ├── AdwTabBar
         └── AdwTabView
-            ├── SSH tab:  GtkPaned [ VTE terminal | SFTP file browser ]
+            ├── SSH tab:  GtkPaned [ SFTP file panel | VTE terminal ]
             ├── SFTP/FTP tab: file browser
             ├── Editor tab: GtkSourceView (save = upload)
             └── RDP tab: framebuffer widget (GdkMemoryTexture)
 ```
 
-File browser: `GtkColumnView` over a `gio::ListStore` of entries (name,
+SSH file panel (`app/src/file_panel.rs`, done): a `GtkListView` over a
+`gio::ListStore`, beside the terminal in a `GtkPaned`. It follows the
+shell's working directory in two ways: from OSC 7 when the remote shell
+emits it (VTE parses it), otherwise by asking the server after each Enter.
+For the latter the shell channel is opened with
+`LC_CORROSIONSHELL_TAB=<uuid>` in its environment (`LC_*` passes the
+default `AcceptEnv`), and an exec channel runs a small `sh` script that
+finds processes carrying that tag in `/proc`, picks the terminal's
+foreground process group and prints its `cwd`. If that never works on a
+server (not Linux, or `AcceptEnv` refused), the tab stops asking.
+
+Standalone file browser (planned): `GtkColumnView` over a `gio::ListStore` of entries (name,
 size, modified, permissions), breadcrumb path bar, drag and drop to and from
 the desktop, upload/download queue with progress, rename, delete, mkdir,
 chmod. Double-clicking a text file opens it in an editor tab; Ctrl+S writes
@@ -183,8 +194,11 @@ drawn by a custom widget; keyboard and pointer events are translated with
    and changed-key refusal, ssh-agent and keyboard-interactive auth with
    OpenSSH-style fallback, copy/paste, reconnect banner. Still to do:
    terminal settings (font, palette, scrollback), find in terminal.
-2. **File browser.** SFTP pane in SSH tabs and standalone SFTP tabs; FTP/FTPS
-   tabs; transfer queue; open-in-editor with save-back; host certificates.
+2. **File browser.** Done: SFTP side panel in SSH tabs that follows the
+   terminal's folder, streamed upload/download (drag and drop in), rename,
+   delete, mkdir, open-in-editor with save-back. Still to do: standalone
+   SFTP and FTP/FTPS tabs, a transfer queue, chmod, drag out to the
+   desktop, host certificates.
 3. **RDP.** IronRDP connection loop, framebuffer widget, input, clipboard,
    dynamic resize, NLA.
 4. **Polish.** Import from `~/.ssh/config`, session folders and search, port

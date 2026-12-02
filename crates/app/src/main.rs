@@ -7,6 +7,7 @@
 
 mod connection_dialog;
 mod editor;
+mod file_panel;
 mod keyring;
 mod login;
 mod prompts;

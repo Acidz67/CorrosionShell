@@ -37,6 +37,13 @@ impl MainWindow {
         let content = adw::ToolbarView::new();
         let header = adw::HeaderBar::new();
         header.pack_start(&new_tab_menu(&tab_view));
+        header.pack_start(
+            &gtk::Button::builder()
+                .icon_name("folder-remote-symbolic")
+                .tooltip_text("Show or hide remote files (Ctrl+Shift+E)")
+                .action_name("win.toggle-files")
+                .build(),
+        );
         content.add_top_bar(&header);
         content.add_top_bar(&tab_bar);
         content.set_content(Some(&tab_view));
@@ -89,6 +96,23 @@ impl MainWindow {
         });
         this.window.add_action(&action);
         app.set_accels_for_action("win.new-connection", &["<Control>n"]);
+
+        // Toggle the file panel of the current SSH tab; disabled elsewhere.
+        let toggle = gio::SimpleAction::new("toggle-files", None);
+        let tv = tab_view.clone();
+        toggle.connect_activate(move |_, _| {
+            if let Some(page) = tv.selected_page() {
+                let _ = page.child().activate_action("tab.toggle-files", None);
+            }
+        });
+        let is_ssh = |tv: &adw::TabView| {
+            tv.selected_page()
+                .is_some_and(|p| p.child().widget_name() == remote::SSH_PAGE_NAME)
+        };
+        toggle.set_enabled(is_ssh(&tab_view));
+        let t = toggle.clone();
+        tab_view.connect_selected_page_notify(move |tv| t.set_enabled(is_ssh(tv)));
+        this.window.add_action(&toggle);
 
         // The window holds the state for its lifetime.
         let keep = RefCell::new(Some(this.clone()));
@@ -272,7 +296,7 @@ fn new_tab_menu(tab_view: &adw::TabView) -> gtk::MenuButton {
     let tv = tab_view.clone();
     let pop = popover.clone();
     scratch.connect_clicked(move |_| {
-        editor::open(&tv, "untitled.txt", "", None);
+        editor::open(&tv, "untitled.txt", None, "", None);
         pop.popdown();
     });
 

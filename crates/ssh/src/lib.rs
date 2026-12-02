@@ -22,7 +22,7 @@ mod shell;
 pub use auth::{
     AuthOutcome, KbdInteractiveResponder, KbdPrompt, KeyLoadError, LoadedKey, load_private_key,
 };
-pub use connection::{ConnectOptions, SshConnection};
+pub use connection::{ConnectOptions, ExecOutput, SshConnection, TAG_VAR};
 pub use hostkey::{HostKeyInfo, HostKeyStatus, HostKeyVerifier, default_known_hosts};
 pub use sftp::SftpFs;
 pub use shell::{ShellChannel, ShellEvent};
