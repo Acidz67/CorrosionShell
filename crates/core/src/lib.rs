@@ -6,7 +6,9 @@
 pub mod error;
 pub mod profile;
 pub mod remote_fs;
+pub mod session_tree;
 
 pub use error::{Error, Result};
 pub use profile::{AuthMethod, Protocol, SessionProfile};
 pub use remote_fs::{DirEntry, EntryKind, RemoteFs};
+pub use session_tree::TreeRow;

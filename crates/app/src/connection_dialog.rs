@@ -198,13 +198,33 @@ pub fn show(
     existing: Option<SessionProfile>,
     on_done: impl Fn(DialogResult) + 'static,
 ) {
-    let editing = existing.is_some();
-    let base = existing.unwrap_or_else(|| {
-        let mut p = SessionProfile::new("", Protocol::Ssh, "");
-        p.username = local_username();
-        p
-    });
+    match existing {
+        Some(p) => show_inner(parent, p, true, on_done),
+        None => show_new(parent, None, on_done),
+    }
+}
 
+/// A "New Connection" dialog, optionally prefilled from `template` (for a
+/// quick-connect host, or just a folder). The template's name is ignored.
+pub fn show_new(
+    parent: &impl IsA<gtk::Widget>,
+    template: Option<SessionProfile>,
+    on_done: impl Fn(DialogResult) + 'static,
+) {
+    let mut base = template.unwrap_or_else(|| SessionProfile::new("", Protocol::Ssh, ""));
+    base.id = uuid::Uuid::new_v4();
+    if base.username.is_empty() && base.auth != AuthMethod::Anonymous {
+        base.username = local_username();
+    }
+    show_inner(parent, base, false, on_done);
+}
+
+fn show_inner(
+    parent: &impl IsA<gtk::Widget>,
+    base: SessionProfile,
+    editing: bool,
+    on_done: impl Fn(DialogResult) + 'static,
+) {
     let dialog = adw::Dialog::builder()
         .title(if editing {
             "Edit Connection"

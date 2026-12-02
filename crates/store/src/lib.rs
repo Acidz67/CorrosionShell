@@ -9,5 +9,5 @@
 mod profiles;
 mod secrets;
 
-pub use profiles::{ProfileStore, ProfileStoreError};
+pub use profiles::{FolderError, ProfileStore, ProfileStoreError};
 pub use secrets::{SecretKind, SecretStore, SecretStoreError};
