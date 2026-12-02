@@ -26,6 +26,17 @@ pub struct SecretRequest {
     pub offer_remember: bool,
 }
 
+/// A yes/no question, e.g. whether to trust a certificate.
+#[derive(Debug, Clone)]
+pub struct ConfirmRequest {
+    pub heading: String,
+    /// Pango markup.
+    pub body_markup: String,
+    pub accept: String,
+    /// Show the accept button in red (risky choice).
+    pub destructive: bool,
+}
+
 pub struct SecretAnswer {
     pub secret: String,
     pub remember: bool,
@@ -39,6 +50,10 @@ enum UiRequest {
     Secret {
         request: SecretRequest,
         reply: oneshot::Sender<Option<SecretAnswer>>,
+    },
+    Confirm {
+        request: ConfirmRequest,
+        reply: oneshot::Sender<bool>,
     },
     KbdInteractive {
         name: String,
@@ -69,6 +84,9 @@ impl Prompter {
                     UiRequest::Secret { request, reply } => {
                         let _ = reply.send(ask_secret(&parent, &request).await);
                     }
+                    UiRequest::Confirm { request, reply } => {
+                        let _ = reply.send(ask_confirm(&parent, &request).await);
+                    }
                     UiRequest::KbdInteractive {
                         name,
                         instructions,
@@ -90,6 +108,21 @@ impl Prompter {
             .await
             .ok()?;
         rx.await.ok().flatten()
+    }
+}
+
+impl Prompter {
+    pub async fn confirm(&self, request: ConfirmRequest) -> bool {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(UiRequest::Confirm { request, reply })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
 }
 
@@ -157,6 +190,26 @@ async fn ask_host_key(parent: &gtk::Widget, info: &HostKeyInfo) -> bool {
         .build();
     dialog.add_responses(&[("cancel", "_Cancel"), ("accept", "_Trust and Connect")]);
     dialog.set_response_appearance("accept", adw::ResponseAppearance::Suggested);
+    dialog.set_close_response("cancel");
+    dialog.set_default_response(Some("cancel"));
+    dialog.choose_future(Some(parent)).await == "accept"
+}
+
+async fn ask_confirm(parent: &gtk::Widget, req: &ConfirmRequest) -> bool {
+    let dialog = adw::AlertDialog::builder()
+        .heading(&req.heading)
+        .body(&req.body_markup)
+        .body_use_markup(true)
+        .build();
+    dialog.add_responses(&[("cancel", "_Cancel"), ("accept", &req.accept)]);
+    dialog.set_response_appearance(
+        "accept",
+        if req.destructive {
+            adw::ResponseAppearance::Destructive
+        } else {
+            adw::ResponseAppearance::Suggested
+        },
+    );
     dialog.set_close_response("cancel");
     dialog.set_default_response(Some("cancel"));
     dialog.choose_future(Some(parent)).await == "accept"

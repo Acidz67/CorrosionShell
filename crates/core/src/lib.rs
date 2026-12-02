@@ -9,4 +9,4 @@ pub mod remote_fs;
 
 pub use error::{Error, Result};
 pub use profile::{AuthMethod, Protocol, SessionProfile};
-pub use remote_fs::{DirEntry, EntryKind, RemoteFs};
+pub use remote_fs::{DirEntry, EntryKind, ProgressFn, RemoteFs};

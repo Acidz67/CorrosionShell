@@ -78,7 +78,7 @@ crates/
   store/  corrosion-store  ProfileStore (TOML) + SecretStore (keyring).
   ssh/    corrosion-ssh    SshConnection, ShellChannel, SftpFs (RemoteFs).
   ftp/    corrosion-ftp    FtpFs (RemoteFs), plain or explicit TLS.
-  rdp/    corrosion-rdp    RdpSettings, RdpSession (stub for now).
+  rdp/    corrosion-rdp    connect() -> RdpSession: TLS + NLA, frames, input.
   app/    corrosionshell   GTK4 binary: window, tabs, sidebar,
                            terminal, editor, file browser.
 ```
@@ -171,9 +171,16 @@ the desktop, upload/download queue with progress, rename, delete, mkdir,
 chmod. Double-clicking a text file opens it in an editor tab; Ctrl+S writes
 it back through `RemoteFs::write_file`.
 
-RDP: decoded frames from IronRDP are copied into a `GdkMemoryTexture` and
-drawn by a custom widget; keyboard and pointer events are translated with
-`ironrdp-input`. Dynamic resize uses the Display Control channel.
+RDP: the session loop decodes updates into an IronRDP `DecodedImage` and
+publishes a copy at most every 33 ms through a `tokio::sync::watch`
+channel; the tab shows it as a `GdkMemoryTexture` in a `GtkPicture` scaled
+to fit. Keys are sent as scan codes (XKB key code - 8 = evdev, mapped to
+set 1), so the server's own layout applies; pointer and wheel events go
+through `ironrdp-input`. The desktop size is taken from the tab when
+connecting. Server certificates are trusted on first use and recorded in
+`~/.config/corrosionshell/rdp_known_certs`; a changed certificate asks
+again with a warning. Security: NLA (CredSSP, NTLM) is preferred, TLS-only
+is allowed for xrdp and older servers.
 
 ## 7. Builds, CI and packaging
 
@@ -196,11 +203,13 @@ drawn by a custom widget; keyboard and pointer events are translated with
    terminal settings (font, palette, scrollback), find in terminal.
 2. **File browser.** Done: SFTP side panel in SSH tabs that follows the
    terminal's folder, streamed upload/download (drag and drop in), rename,
-   delete, mkdir, open-in-editor with save-back. Still to do: standalone
-   SFTP and FTP/FTPS tabs, a transfer queue, chmod, drag out to the
-   desktop, host certificates.
-3. **RDP.** IronRDP connection loop, framebuffer widget, input, clipboard,
-   dynamic resize, NLA.
+   delete, mkdir, open-in-editor with save-back, and standalone SFTP and
+   FTP/FTPS tabs. Still to do: a transfer queue, chmod UI, drag out to the
+   desktop, FTPS certificate trust prompt.
+3. **RDP.** Done: IronRDP connection loop with NLA, certificate
+   trust-on-first-use, framebuffer widget, mouse and keyboard,
+   Ctrl+Alt+Del, reconnect. Still to do: clipboard, live resize (Display
+   Control channel), Kerberos, audio, drive redirection.
 4. **Polish.** Import from `~/.ssh/config`, session folders and search, port
    forwarding, jump hosts (ProxyJump), split terminals, Flatpak release.
 

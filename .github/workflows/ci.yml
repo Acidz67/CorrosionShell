@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config \
             libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev libgtksourceview-5-dev \
-            openssh-server openssh-client
+            openssh-server openssh-client python3-pyftpdlib
 
       - uses: dtolnay/rust-toolchain@stable
         with:
