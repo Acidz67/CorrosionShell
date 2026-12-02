@@ -1,0 +1,16 @@
+[package]
+name = "corrosion-ftp"
+description = "FTP and FTPS file access for CorrosionShell, built on suppaftp."
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+corrosion-core.workspace = true
+async-trait.workspace = true
+rustls-native-certs.workspace = true
+suppaftp.workspace = true
+tokio-rustls.workspace = true
+tokio.workspace = true
+tracing.workspace = true
