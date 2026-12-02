@@ -8,9 +8,18 @@ rust-version.workspace = true
 
 [dependencies]
 corrosion-core.workspace = true
+async-trait.workspace = true
 ironrdp-connector.workspace = true
 ironrdp-graphics.workspace = true
 ironrdp-input.workspace = true
 ironrdp-pdu.workspace = true
 ironrdp-session.workspace = true
 ironrdp-tokio.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+x509-cert.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

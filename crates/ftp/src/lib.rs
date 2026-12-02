@@ -153,7 +153,10 @@ async fn open(config: &FtpConfig) -> Result<Stream> {
         .ok_or_else(|| Error::Connect(format!("cannot resolve {host}")))?;
     let mut stream = Stream::connect_timeout(addr, CONNECT_TIMEOUT)
         .await
-        .map_err(|e| Error::Connect(e.to_string()))?;
+        .map_err(|e| match e {
+            FtpError::ConnectionError(io) => Error::Connect(io.to_string()),
+            other => Error::Connect(other.to_string()),
+        })?;
     // Servers behind NAT often announce a private address for passive
     // data connections; use the control connection's address instead.
     stream.set_passive_nat_workaround(true);

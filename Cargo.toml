@@ -45,6 +45,8 @@ ironrdp-graphics = "0.11"
 ironrdp-input = "0.9"
 ironrdp-pdu = "0.11"
 ironrdp-tokio = "0.12"
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+sha2 = "0.11"
 
 # Secrets (freedesktop Secret Service, with encrypted-file fallback)
 oo7 = { version = "0.7", default-features = false, features = ["tokio", "native_crypto"] }

@@ -9,8 +9,9 @@ Runs on x86_64 and aarch64.
 tabs with a password, a private key (encrypted or not), ssh-agent or
 keyboard-interactive / 2FA, and reconnect a dropped session. Each SSH tab
 has a remote file panel on the left (SFTP over the same login) that follows
-the terminal's folder; see below. Standalone SFTP/FTP tabs are not wired up
-yet; RDP is a stub. See
+the terminal's folder; see below. SFTP and FTP/FTPS sessions open as
+full-tab file browsers, and RDP sessions show the remote desktop (NLA or
+TLS, scaled to the tab, with mouse and keyboard). See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and milestones.
 
 ## Remote file panel in SSH tabs
