@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.acidz67.CorrosionShell</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>CorrosionShell</name>
+  <summary>SSH, SFTP, FTP and RDP client</summary>
+  <description>
+    <p>
+      CorrosionShell connects to your servers over SSH, SFTP, FTP/FTPS and RDP.
+      Sessions open in tabs, saved logins live in the system keyring, and a
+      remote file browser and syntax-highlighting editor work on files in place.
+    </p>
+  </description>
+  <developer id="io.github.acidz67">
+    <name>acidz67</name>
+  </developer>
+  <launchable type="desktop-id">io.github.acidz67.CorrosionShell.desktop</launchable>
+  <provides>
+    <binary>corrosionshell</binary>
+  </provides>
+  <url type="homepage">https://github.com/acidz67/corrosionshell</url>
+  <url type="bugtracker">https://github.com/acidz67/corrosionshell/issues</url>
+  <categories>
+    <category>Network</category>
+    <category>RemoteAccess</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+</component>

@@ -37,6 +37,8 @@ fn main() -> gtk::glib::ExitCode {
         .init();
 
     let app = adw::Application::builder().application_id(APP_ID).build();
+    // Matches the icon installed by the .deb/.rpm/AppImage (packaging/icons).
+    app.connect_startup(|_| gtk::Window::set_default_icon_name(APP_ID));
     app.connect_activate(|app| window::build(app).present());
     app.run()
 }
