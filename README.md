@@ -80,6 +80,21 @@ tunnel runs over a saved SSH session (and its jump hosts):
 * Tip: for RDP to a machine behind SSH, add a local forward to its port
   3389 and point an RDP session at `127.0.0.1` and the local port.
 
+## X11 forwarding
+
+Turn on *X11 forwarding* in an SSH session's settings, and graphical
+programs you start in its terminal (`xclock`, `gedit`, `virt-manager`…) open
+as windows on your desktop, like `ssh -Y`.
+
+* On Wayland they go to XWayland, which GNOME, KDE and most other
+  compositors provide; on X11 to your X server. CorrosionShell uses
+  `$DISPLAY`, or the first X server it finds if that is not set.
+* The server only ever gets a random cookie. CorrosionShell checks it on
+  every incoming window and swaps in your display's real cookie (from
+  `$XAUTHORITY` or `~/.Xauthority`) locally.
+* The server needs `X11Forwarding yes` in `sshd_config` and `xauth`
+  installed. If it refuses, the terminal says so and the shell opens anyway.
+
 ## Planned features
 
 * SSH terminal with key auth (ed25519, ECDSA, RSA, encrypted keys, ssh-agent)
@@ -89,6 +104,7 @@ tunnel runs over a saved SSH session (and its jump hosts):
 * Syntax-highlighted editor that saves straight back to the server
 * RDP remote desktop
 * SSH tunnels (local, remote, SOCKS) and jump hosts
+* X11 forwarding for remote graphical programs
 
 ## Building
 

@@ -215,7 +215,10 @@ is allowed for xrdp and older servers.
    saved sessions; `SshConnection::connect_via` runs the next handshake over
    a `direct-tcpip` channel) and saved SSH tunnels (`corrosion_core::Tunnel`;
    local, remote and SOCKS4/5 forwards in `corrosion-ssh::forward`, managed
-   by `corrosionshell::tunnels`, one connection per running tunnel). Still to
+   by `corrosionshell::tunnels`, one connection per running tunnel), and X11
+   forwarding (`SessionProfile::x11_forwarding`; `corrosion-ssh::x11` hands
+   the server a fake MIT cookie and swaps in the local display's real one
+   on each `x11` channel, `ssh -Y` style). Still to
    do: import from `~/.ssh/config`, session search, split terminals, Flatpak
    release.
 

@@ -89,6 +89,7 @@ struct Form {
     /// "None", then the saved SSH sessions in `jump_ids` order.
     jump: adw::ComboRow,
     jump_ids: Vec<uuid::Uuid>,
+    x11: adw::SwitchRow,
     save: gtk::Button,
     connect: gtk::Button,
     editing: bool,
@@ -142,6 +143,7 @@ impl Form {
         self.jump.set_visible(
             matches!(self.protocol(), Protocol::Ssh | Protocol::Sftp) && !self.jump_ids.is_empty(),
         );
+        self.x11.set_visible(self.protocol() == Protocol::Ssh);
         self.validate();
     }
 
@@ -187,6 +189,7 @@ impl Form {
                 .and_then(|i| self.jump_ids.get(i).copied()),
             _ => None,
         };
+        p.x11_forwarding = p.protocol == Protocol::Ssh && self.x11.is_active();
         p
     }
 }
@@ -309,6 +312,12 @@ pub fn show(
     session.add(&name);
     session.add(&group);
     session.add(&initial_dir);
+    let x11 = adw::SwitchRow::builder()
+        .title("X11 forwarding")
+        .subtitle("Show graphical programs started on the server in windows on this desktop")
+        .active(base.x11_forwarding)
+        .build();
+    session.add(&x11);
 
     let page = adw::PreferencesPage::new();
     page.add(&server);
@@ -351,6 +360,7 @@ pub fn show(
         initial_dir,
         jump,
         jump_ids,
+        x11,
         save,
         connect,
         editing,
