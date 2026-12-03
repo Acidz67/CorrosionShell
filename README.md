@@ -52,6 +52,34 @@ button in the file panel's toolbar.
 * If the session disconnects, the transfer tab waits and picks the
   connection up again when you reconnect.
 
+## SSH tunnels and jump hosts
+
+![SSH tunnel manager](docs/img/ssh-tunnels.png)
+
+**Jump hosts.** In a session's settings, pick another saved SSH session as
+its *Jump host* (like OpenSSH `ProxyJump`). CorrosionShell logs in to the
+jump host first, then reaches the server through it; the jump host can have
+its own jump host, so chains work too. Each hop uses its own saved login
+method and keyring secrets, and host keys are checked end to end. Works for
+SSH and SFTP sessions, and for tunnels.
+
+**Tunnels.** The ⇄ button in the header bar opens the tunnel manager. Each
+tunnel runs over a saved SSH session (and its jump hosts):
+
+| Type | Same as | Use it to |
+|---|---|---|
+| Local forward | `ssh -L` | Reach something only the server can see, e.g. a database: `127.0.0.1:15432 → db.internal:5432` |
+| Remote forward | `ssh -R` | Publish a port of this computer on the server, e.g. a dev server: server `127.0.0.1:8080 → localhost:3000` |
+| Dynamic (SOCKS) | `ssh -D` | Run a SOCKS4/4a/5 proxy here; point a browser at it to browse from the server's network |
+
+* Start and stop with the switch; the row shows open and total connections
+  and bytes moved. Tunnels are saved, and *Start when CorrosionShell opens*
+  brings them up on launch.
+* Each running tunnel keeps its own connection. If it drops, the row turns
+  red with the reason; flip the switch to start it again.
+* Tip: for RDP to a machine behind SSH, add a local forward to its port
+  3389 and point an RDP session at `127.0.0.1` and the local port.
+
 ## Planned features
 
 * SSH terminal with key auth (ed25519, ECDSA, RSA, encrypted keys, ssh-agent)
@@ -60,6 +88,7 @@ button in the file panel's toolbar.
 * Remote file browser for SFTP and FTP/FTPS, with drag and drop transfers
 * Syntax-highlighted editor that saves straight back to the server
 * RDP remote desktop
+* SSH tunnels (local, remote, SOCKS) and jump hosts
 
 ## Building
 

@@ -211,8 +211,13 @@ is allowed for xrdp and older servers.
    trust-on-first-use, framebuffer widget, mouse and keyboard,
    Ctrl+Alt+Del, reconnect. Still to do: clipboard, live resize (Display
    Control channel), Kerberos, audio, drive redirection.
-4. **Polish.** Import from `~/.ssh/config`, session folders and search, port
-   forwarding, jump hosts (ProxyJump), split terminals, Flatpak release.
+4. **Polish.** Done: jump hosts (`SessionProfile::jump_host`, a chain of
+   saved sessions; `SshConnection::connect_via` runs the next handshake over
+   a `direct-tcpip` channel) and saved SSH tunnels (`corrosion_core::Tunnel`;
+   local, remote and SOCKS4/5 forwards in `corrosion-ssh::forward`, managed
+   by `corrosionshell::tunnels`, one connection per running tunnel). Still to
+   do: import from `~/.ssh/config`, session search, split terminals, Flatpak
+   release.
 
 ## 9. Known risks
 

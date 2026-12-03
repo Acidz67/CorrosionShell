@@ -27,13 +27,47 @@ pub struct LoginRequest {
     pub profile: SessionProfile,
     /// Secret typed in the connection dialog, used before the keyring.
     pub initial_secret: Option<String>,
+    /// Jump hosts to go through, outermost first (see
+    /// [`SessionProfile::jump_chain`]). Each logs in with its own saved
+    /// method and keyring secrets.
+    pub jumps: Vec<SessionProfile>,
 }
 
+/// Log in to `req.profile`, through its jump hosts if it has any.
 pub async fn login(req: LoginRequest, prompter: Prompter, status: Status) -> Result<SshConnection> {
-    let LoginRequest {
-        profile,
-        mut initial_secret,
-    } = req;
+    let mut via: Option<Arc<SshConnection>> = None;
+    for jump in &req.jumps {
+        let _ = status.try_send(format!("Jump host: {}", jump.name));
+        let conn = Box::pin(login_one(jump, None, via.take(), &prompter, &status))
+            .await
+            .map_err(|e| match e {
+                Error::AuthFailed => {
+                    Error::Connect(format!("could not log in to jump host “{}”", jump.name))
+                }
+                other => other,
+            })?;
+        via = Some(Arc::new(conn));
+    }
+    // Boxed: the login future is deep enough to overflow rustc's layout
+    // query limit when nested in the tabs' tasks.
+    Box::pin(login_one(
+        &req.profile,
+        req.initial_secret,
+        via,
+        &prompter,
+        &status,
+    ))
+    .await
+}
+
+async fn login_one(
+    profile: &SessionProfile,
+    mut initial_secret: Option<String>,
+    via: Option<Arc<SshConnection>>,
+    prompter: &Prompter,
+    status: &Status,
+) -> Result<SshConnection> {
+    let profile = profile.clone();
     let say = |msg: String| {
         let _ = status.try_send(msg);
     };
@@ -43,18 +77,32 @@ pub async fn login(req: LoginRequest, prompter: Prompter, status: Status) -> Res
     } else {
         profile.username.trim().to_owned()
     };
-    say(format!(
-        "Connecting to {}:{}...",
-        profile.host, profile.port
-    ));
     let opts = ConnectOptions::new(profile.host.trim(), profile.port);
-    let mut conn = SshConnection::connect(&opts, Arc::new(prompter.clone())).await?;
+    let verifier = Arc::new(prompter.clone());
+    let mut conn = match via {
+        Some(jump) => {
+            say(format!(
+                "Connecting to {}:{} through {}...",
+                profile.host,
+                profile.port,
+                jump.host()
+            ));
+            SshConnection::connect_via(&opts, verifier, jump).await?
+        }
+        None => {
+            say(format!(
+                "Connecting to {}:{}...",
+                profile.host, profile.port
+            ));
+            SshConnection::connect(&opts, verifier).await?
+        }
+    };
 
     let ctx = Ctx {
         profile: &profile,
         user: &user,
-        prompter: &prompter,
-        status: &status,
+        prompter,
+        status,
     };
 
     let mut outcome = match &profile.auth {
@@ -77,7 +125,7 @@ pub async fn login(req: LoginRequest, prompter: Prompter, status: Status) -> Res
             say(format!(
                 "Authenticating as {user} (keyboard-interactive)..."
             ));
-            conn.auth_keyboard_interactive(&user, &prompter).await?
+            conn.auth_keyboard_interactive(&user, prompter).await?
         }
         AuthMethod::Anonymous => conn.auth_none(&user).await?,
     };
@@ -91,7 +139,7 @@ pub async fn login(req: LoginRequest, prompter: Prompter, status: Status) -> Res
             && profile.auth != AuthMethod::KeyboardInteractive
         {
             say("Server asks for keyboard-interactive authentication...".into());
-            conn.auth_keyboard_interactive(&user, &prompter).await?
+            conn.auth_keyboard_interactive(&user, prompter).await?
         } else if outcome.allows("password") && profile.auth != AuthMethod::Password {
             say("Server asks for a password...".into());
             password(&ctx, &mut conn, None).await?

@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use corrosion_core::{Error, RemoteFs};
 use corrosion_ssh::{
-    ConnectOptions, HostKeyInfo, HostKeyVerifier, KeyLoadError, ShellEvent, SshConnection,
-    load_private_key,
+    ConnectOptions, ForwardStats, HostKeyInfo, HostKeyVerifier, KeyLoadError, ShellEvent,
+    SshConnection, load_private_key, run_local_forward, run_socks_proxy,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SSHD: &str = "/usr/sbin/sshd";
 const PASSPHRASE: &str = "correct horse";
@@ -70,7 +71,12 @@ fn start_server() -> Option<Server> {
         eprintln!("skipping: {SSHD} or ssh-keygen not installed");
         return None;
     }
-    let dir = std::env::temp_dir().join(format!("cs-sshd-{}", std::process::id()));
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "cs-sshd-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -300,5 +306,126 @@ async fn login_shell_and_sftp_against_local_sshd() {
         other => panic!("expected HostKeyChanged, got {other:?}"),
     }
     assert_eq!(trusting.asked.load(Ordering::SeqCst), 0);
+    drop(server);
+}
+
+/// A local TCP server that answers each connection with `reply` + what it read.
+async fn echo_server(reply: &'static str) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                let mut out = reply.as_bytes().to_vec();
+                out.extend_from_slice(&buf[..n]);
+                let _ = tcp.write_all(&out).await;
+            });
+        }
+    });
+    port
+}
+
+async fn ask(mut tcp: tokio::net::TcpStream, msg: &[u8]) -> String {
+    tcp.write_all(msg).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), tcp.read_to_end(&mut buf))
+        .await
+        .expect("no answer through the tunnel")
+        .unwrap();
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jump_host_and_port_forwards() {
+    let Some(server) = start_server() else { return };
+    let user = current_user();
+    let mut opts = ConnectOptions::new("127.0.0.1", server.port);
+    opts.known_hosts = Some(server.dir.join("known_hosts"));
+    let key = load_private_key(&server.dir.join("id_plain"), None).unwrap();
+
+    // The jump host is the same server: connect through it to itself.
+    let mut jump = SshConnection::connect(&opts, Verifier::new(true))
+        .await
+        .unwrap();
+    assert!(jump.auth_key(&user, &key).await.unwrap().success());
+    let jump = Arc::new(jump);
+    let mut conn = SshConnection::connect_via(&opts, Verifier::new(true), jump.clone())
+        .await
+        .unwrap();
+    assert!(conn.auth_key(&user, &key).await.unwrap().success());
+    let out = conn.exec("echo via-$((6*7))").await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "via-42");
+    let conn = Arc::new(conn);
+    let target = echo_server("echo:").await;
+
+    // Local forward.
+    let stats = Arc::new(ForwardStats::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_port = listener.local_addr().unwrap().port();
+    let fwd = tokio::spawn(run_local_forward(
+        conn.clone(),
+        listener,
+        "127.0.0.1".into(),
+        target,
+        stats.clone(),
+    ));
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+        .await
+        .unwrap();
+    assert_eq!(ask(tcp, b"hi").await, "echo:hi");
+    assert_eq!(stats.total(), 1);
+    fwd.abort();
+
+    // SOCKS5 with a host name.
+    let stats = Arc::new(ForwardStats::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = listener.local_addr().unwrap().port();
+    let socks = tokio::spawn(run_socks_proxy(conn.clone(), listener, stats.clone()));
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+        .await
+        .unwrap();
+    tcp.write_all(&[5, 1, 0]).await.unwrap();
+    let mut hello = [0u8; 2];
+    tcp.read_exact(&mut hello).await.unwrap();
+    assert_eq!(hello, [5, 0]);
+    let mut req = vec![5, 1, 0, 3, 9];
+    req.extend_from_slice(b"localhost");
+    req.extend_from_slice(&target.to_be_bytes());
+    tcp.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 10];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0, "SOCKS reply {reply:?}");
+    assert_eq!(ask(tcp, b"socks").await, "echo:socks");
+    socks.abort();
+
+    // Remote forward: the server listens, we connect to the target.
+    let stats = Arc::new(ForwardStats::default());
+    let bound = conn
+        .request_remote_forward("127.0.0.1", 0, "127.0.0.1", target, stats.clone())
+        .await
+        .unwrap();
+    assert_ne!(bound, 0);
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", bound))
+        .await
+        .unwrap();
+    assert_eq!(ask(tcp, b"rev").await, "echo:rev");
+    assert_eq!(stats.total(), 1);
+    conn.cancel_remote_forward("127.0.0.1", bound)
+        .await
+        .unwrap();
+
+    // Closing the connection closes the jump host too.
+    conn.disconnect().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !jump.is_closed() {
+        assert!(Instant::now() < deadline, "jump host still open");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(conn.is_closed());
     drop(server);
 }
