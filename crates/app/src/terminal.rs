@@ -1,6 +1,10 @@
+use std::rc::Rc;
+
 use adw::prelude::*;
 use gtk::glib;
 use vte::prelude::*;
+
+use crate::panes::{Pane, PaneSpec, PaneStatus};
 
 /// A VTE terminal with our defaults and clipboard shortcuts
 /// (Ctrl+Shift+C / Ctrl+Shift+V, as in GNOME Terminal).
@@ -38,29 +42,53 @@ pub fn new_terminal() -> vte::Terminal {
     term
 }
 
-/// A local shell, mostly useful as a smoke test of the terminal widget.
+/// A local shell in a new tab.
 pub fn open_local(tab_view: &adw::TabView) {
-    let term = new_terminal();
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    term.spawn_async(
-        vte::PtyFlags::DEFAULT,
-        None,
-        &[shell.as_str()],
-        &[],
-        glib::SpawnFlags::DEFAULT,
-        || {},
-        -1,
-        gtk::gio::Cancellable::NONE,
-        |res| {
-            if let Err(e) = res {
-                tracing::error!("could not start local shell: {e}");
-            }
-        },
-    );
-    let page = tab_view.append(&term);
-    page.set_title("Local");
-    tab_view.set_selected_page(&page);
-    term.grab_focus();
+    crate::panes::open(tab_view, crate::panes::PaneSpec::Local, None);
+}
+
+/// A pane running the user's shell on this computer.
+pub struct LocalPane {
+    term: vte::Terminal,
+}
+
+impl LocalPane {
+    pub fn new(status: PaneStatus) -> Rc<LocalPane> {
+        let term = new_terminal();
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        term.spawn_async(
+            vte::PtyFlags::DEFAULT,
+            None,
+            &[shell.as_str()],
+            &[],
+            glib::SpawnFlags::DEFAULT,
+            || {},
+            -1,
+            gtk::gio::Cancellable::NONE,
+            |res| {
+                if let Err(e) = res {
+                    tracing::error!("could not start local shell: {e}");
+                }
+            },
+        );
+        term.connect_child_exited(|t, _| feed_status(t, "\r\n[process exited]"));
+        status.set_title("Local");
+        status.set_tooltip("Local shell");
+        Rc::new(LocalPane { term })
+    }
+}
+
+impl Pane for LocalPane {
+    fn widget(&self) -> gtk::Widget {
+        self.term.clone().upcast()
+    }
+    fn terminal(&self) -> vte::Terminal {
+        self.term.clone()
+    }
+    fn split_spec(&self) -> PaneSpec {
+        PaneSpec::Local
+    }
+    fn shutdown(&self) {}
 }
 
 /// Write a status line in dim text, so it stands apart from remote output.

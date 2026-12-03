@@ -12,6 +12,7 @@ mod files_tab;
 mod keyring;
 mod local_panel;
 mod login;
+mod panes;
 mod prompts;
 mod rdp_tab;
 mod remote;
