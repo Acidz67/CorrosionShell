@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use corrosion_core::{Error, RemoteFs};
 use corrosion_ssh::{
     ConnectOptions, ForwardStats, HostKeyInfo, HostKeyVerifier, KeyLoadError, ShellEvent,
-    SshConnection, load_private_key, run_local_forward, run_socks_proxy,
+    SshConnection, X11Display, load_private_key, run_local_forward, run_socks_proxy,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -105,6 +105,7 @@ fn start_server() -> Option<Server> {
          PermitRootLogin prohibit-password\n\
          Subsystem sftp internal-sftp\n\
          AcceptEnv LANG LC_*\n\
+         X11Forwarding yes\n\
          LogLevel ERROR\n",
         dir = dir.display()
     );
@@ -427,5 +428,129 @@ async fn jump_host_and_port_forwards() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(conn.is_closed());
+    drop(server);
+}
+
+/// Collect a shell's output until it closes.
+async fn shell_output(mut events: tokio::sync::mpsc::UnboundedReceiver<ShellEvent>) -> String {
+    let mut output = Vec::new();
+    let collect = async {
+        while let Some(ev) = events.recv().await {
+            match ev {
+                ShellEvent::Data(d) => output.extend_from_slice(&d),
+                ShellEvent::Exit(_) => {}
+                ShellEvent::Closed => break,
+            }
+        }
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(20), collect)
+        .await
+        .is_ok();
+    let text = String::from_utf8_lossy(&output).into_owned();
+    assert!(finished, "shell did not exit; output so far: {text}");
+    text
+}
+
+/// A throwaway Xvfb that insists on a cookie.
+struct Xvfb {
+    child: Child,
+}
+
+impl Drop for Xvfb {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn x11_forwarding_reaches_local_display() {
+    if !Path::new("/usr/bin/Xvfb").exists() || !have("xauth") || !have("xdpyinfo") {
+        eprintln!("skipping: Xvfb, xauth or xdpyinfo not installed");
+        return;
+    }
+    if !running_as_root() {
+        eprintln!("skipping: the X11 check needs a PTY shell, so sshd must run as root");
+        return;
+    }
+    let Some(server) = start_server() else { return };
+
+    // A local X server on a free display number, with its own cookie file.
+    let number = (70..200)
+        .find(|n| !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists())
+        .unwrap();
+    let authfile = server.dir.join("Xauthority");
+    let ok = Command::new("xauth")
+        .arg("-f")
+        .arg(&authfile)
+        .args([
+            "add",
+            &format!(":{number}"),
+            ".",
+            "0123456789abcdef0123456789abcdef",
+        ])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "xauth add failed");
+    let _xvfb = Xvfb {
+        child: Command::new("/usr/bin/Xvfb")
+            .arg(format!(":{number}"))
+            .args(["-nolisten", "tcp", "-auth"])
+            .arg(&authfile)
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn Xvfb"),
+    };
+    let socket = format!("/tmp/.X11-unix/X{number}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !Path::new(&socket).exists() {
+        assert!(Instant::now() < deadline, "Xvfb did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut opts = ConnectOptions::new("127.0.0.1", server.port);
+    opts.known_hosts = Some(server.dir.join("known_hosts"));
+    let mut conn = SshConnection::connect(&opts, Verifier::new(true))
+        .await
+        .unwrap();
+    let key = load_private_key(&server.dir.join("id_plain"), None).unwrap();
+    assert!(
+        conn.auth_key(&current_user(), &key)
+            .await
+            .unwrap()
+            .success()
+    );
+
+    let mut display = X11Display::parse(&format!(":{number}")).unwrap();
+    display.xauthority = Some(authfile);
+    assert!(
+        display.cookie().is_some(),
+        "cookie not found in our Xauthority"
+    );
+    conn.enable_x11_forwarding(display).unwrap();
+
+    let (shell, events) = conn.open_shell(80, 24).await.unwrap();
+    assert!(!conn.x11_refused(), "sshd refused X11 forwarding");
+    // A program on the server reaches Xvfb with the fake cookie sshd gave
+    // it; one without that cookie is turned away by us.
+    shell.write(
+        b"echo display=$DISPLAY; \
+          xdpyinfo >/dev/null && echo x11-$((40+2)); \
+          XAUTHORITY=/dev/null xdpyinfo >/dev/null 2>&1 || echo no-cookie-$((40+1)); \
+          exit\n"
+            .to_vec(),
+    );
+    let text = shell_output(events).await;
+    assert!(text.contains("display=localhost:"), "shell output: {text}");
+    assert!(text.contains("x11-42"), "shell output: {text}");
+    assert!(text.contains("no-cookie-41"), "shell output: {text}");
+
+    // Turned off: new shells do not ask.
+    conn.disable_x11_forwarding();
+    let (shell, events) = conn.open_shell(80, 24).await.unwrap();
+    shell.write(b"echo display=[${DISPLAY:-none}]; exit\n".to_vec());
+    assert!(shell_output(events).await.contains("display=[none]"));
+    conn.disconnect().await.unwrap();
     drop(server);
 }

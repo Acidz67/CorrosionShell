@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +14,10 @@ use crate::forward::{self, ForwardStats, RemoteForwards};
 use crate::hostkey::{self, HostKeyInfo, HostKeyStatus, HostKeyVerifier};
 use crate::sftp::SftpFs;
 use crate::shell::{ShellChannel, ShellEvent};
+use crate::x11::{self, X11Display, X11Forwarding};
+
+/// X11 forwarding state shared with the handler; `None` while off.
+type X11Slot = Arc<Mutex<Option<Arc<X11Forwarding>>>>;
 
 /// Where to connect and which `known_hosts` file to trust.
 #[derive(Debug, Clone)]
@@ -52,6 +57,7 @@ struct Handler {
     rejection: Arc<Mutex<Option<Rejection>>>,
     /// Active remote forwards, by the port bound on the server.
     remote_forwards: RemoteForwards,
+    x11: X11Slot,
 }
 
 impl Handler {
@@ -144,6 +150,31 @@ impl client::Handler for Handler {
         ));
         Ok(())
     }
+
+    /// A remote X11 program connected to the display we asked for.
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        originator_address: &str,
+        originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let Some(fwd) = self.x11.lock().unwrap().clone() else {
+            warn!("server opened an X11 channel, but X11 forwarding is off");
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(x11::serve(
+            channel.into_stream(),
+            fwd,
+            format!("{originator_address}:{originator_port}"),
+        ));
+        Ok(())
+    }
 }
 
 /// An SSH connection that can host several channels. After
@@ -156,6 +187,9 @@ pub struct SshConnection {
     /// The jump host this connection runs through, kept alive with it.
     via: Option<Arc<SshConnection>>,
     remote_forwards: RemoteForwards,
+    x11: X11Slot,
+    /// The server turned down the last X11 forwarding request.
+    x11_refused: AtomicBool,
 }
 
 /// A TCP connection carried over SSH (a `direct-tcpip` channel).
@@ -232,6 +266,7 @@ impl SshConnection {
             .ok_or_else(|| Error::Connect("no home directory for known_hosts".into()))?;
         let rejection = Arc::new(Mutex::new(None));
         let remote_forwards = RemoteForwards::default();
+        let x11 = X11Slot::default();
         let handler = Handler {
             host: opts.host.clone(),
             port: opts.port,
@@ -239,6 +274,7 @@ impl SshConnection {
             verifier,
             rejection: rejection.clone(),
             remote_forwards: remote_forwards.clone(),
+            x11: x11.clone(),
         };
 
         let host = opts.host.clone();
@@ -267,6 +303,8 @@ impl SshConnection {
             authenticated: false,
             via,
             remote_forwards,
+            x11,
+            x11_refused: AtomicBool::new(false),
         })
     }
 
@@ -500,7 +538,8 @@ impl SshConnection {
         rows: u32,
     ) -> Result<(ShellChannel, mpsc::UnboundedReceiver<ShellEvent>)> {
         self.ensure_authenticated()?;
-        let channel = self.handle.channel_open_session().await.map_err(proto)?;
+        let mut channel = self.handle.channel_open_session().await.map_err(proto)?;
+        self.request_x11(&mut channel).await;
         channel
             .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
             .await
@@ -521,15 +560,79 @@ impl SshConnection {
         tag: &str,
     ) -> Result<(ShellChannel, mpsc::UnboundedReceiver<ShellEvent>)> {
         self.ensure_authenticated()?;
-        let channel = self.handle.channel_open_session().await.map_err(proto)?;
+        let mut channel = self.handle.channel_open_session().await.map_err(proto)?;
         // No reply wanted: a refusal is not an error.
         let _ = channel.set_env(false, TAG_VAR, tag).await;
+        self.request_x11(&mut channel).await;
         channel
             .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
             .await
             .map_err(proto)?;
         channel.request_shell(true).await.map_err(proto)?;
         Ok(ShellChannel::spawn(channel))
+    }
+
+    /// Forward X11 programs started from shells opened after this call to
+    /// `display` (OpenSSH `ForwardX11Trusted`). The server only sees a
+    /// random cookie; the display's real cookie, if it has one, is read from
+    /// its Xauthority file now and stays local. Check
+    /// [`x11_refused`](Self::x11_refused) after opening a shell to learn
+    /// whether the server agreed.
+    pub fn enable_x11_forwarding(&self, display: X11Display) -> Result<()> {
+        let fake = x11::fake_cookie()?;
+        let real = display.cookie();
+        if real.is_none() {
+            let name = &display.name;
+            debug!("no X11 cookie for {name}; connecting without one");
+        }
+        *self.x11.lock().unwrap() = Some(Arc::new(X11Forwarding {
+            display,
+            fake,
+            real,
+        }));
+        Ok(())
+    }
+
+    /// Stop asking for X11 forwarding on new shells. Programs already
+    /// connected keep running; new ones on old shells are turned away.
+    pub fn disable_x11_forwarding(&self) {
+        *self.x11.lock().unwrap() = None;
+    }
+
+    /// Whether the server refused X11 forwarding for the last shell
+    /// (`X11Forwarding no`, or `xauth` missing on the server).
+    pub fn x11_refused(&self) -> bool {
+        self.x11_refused.load(Ordering::Relaxed)
+    }
+
+    /// Ask for X11 forwarding on a fresh session channel, if enabled, and
+    /// wait for the answer so it is not mistaken for the PTY's.
+    async fn request_x11(&self, channel: &mut russh::Channel<client::Msg>) {
+        let Some(fwd) = self.x11.lock().unwrap().clone() else {
+            return;
+        };
+        let cookie = x11::hex(&fwd.fake);
+        let screen = fwd.display.screen;
+        let asked = channel
+            .request_x11(true, false, x11::MIT_COOKIE, cookie, screen)
+            .await
+            .is_ok();
+        let accepted = asked
+            && tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match channel.wait().await {
+                        Some(russh::ChannelMsg::Success) => return true,
+                        Some(russh::ChannelMsg::Failure) | None => return false,
+                        Some(_) => {}
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false);
+        if !accepted {
+            warn!("{} refused X11 forwarding", self.host);
+        }
+        self.x11_refused.store(!accepted, Ordering::Relaxed);
     }
 
     /// Run `command` on a separate channel and collect its output.

@@ -79,6 +79,10 @@ pub struct SessionProfile {
     /// That session may itself have a jump host, forming a chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_host: Option<Uuid>,
+    /// Show graphical programs started in the SSH shell on this desktop
+    /// (X11 forwarding, like `ssh -Y`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub x11_forwarding: bool,
 }
 
 impl SessionProfile {
@@ -94,6 +98,7 @@ impl SessionProfile {
             auth: AuthMethod::Password,
             initial_dir: None,
             jump_host: None,
+            x11_forwarding: false,
         }
     }
 

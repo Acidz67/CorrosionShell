@@ -45,6 +45,23 @@ pub fn tooltip(profile: &SessionProfile, jumps: &[SessionProfile]) -> String {
     text
 }
 
+/// Turn on X11 forwarding to this desktop's display (XWayland on Wayland),
+/// or say in the terminal why it cannot be.
+fn x11_forwarding(conn: &SshConnection, status: &async_channel::Sender<String>) {
+    let result = corrosion_ssh::X11Display::from_env()
+        .map_err(|e| e.to_string())
+        .and_then(|d| {
+            let name = d.name.clone();
+            conn.enable_x11_forwarding(d)
+                .map(|()| name)
+                .map_err(|e| e.to_string())
+        });
+    let _ = status.try_send(match result {
+        Ok(name) => format!("X11 forwarding to display {name}"),
+        Err(e) => format!("X11 forwarding is off: {e}"),
+    });
+}
+
 /// Widget name of SSH tab pages, so the window can tell them apart.
 pub const SSH_PAGE_NAME: &str = "ssh-session";
 
@@ -290,10 +307,20 @@ impl SshTab {
         );
 
         let tag = self.tag.clone();
+        let x11 = self.profile.x11_forwarding;
         let task = crate::runtime().spawn(async move {
             let result = async {
+                let x11_status = status_tx.clone();
                 let conn = login::login(req, prompter, status_tx).await?;
+                if x11 {
+                    x11_forwarding(&conn, &x11_status);
+                }
                 let (shell, events) = conn.open_tagged_shell(cols, rows, &tag).await?;
+                if x11 && conn.x11_refused() {
+                    let _ = x11_status.try_send(
+                        "X11 forwarding was refused by the server (it needs X11Forwarding yes in sshd_config and xauth installed)".into(),
+                    );
+                }
                 Ok::<_, Error>((Arc::new(conn), shell, events))
             }
             .await;
