@@ -53,12 +53,37 @@ pub trait RemoteFs: Send + Sync {
     async fn size(&self, path: &str) -> Result<u64>;
 
     /// Copy the remote file `remote` to the local file `local`, reporting
-    /// progress. Backends should stream; the default reads it all into
-    /// memory first.
+    /// progress.
     async fn download(
         &self,
         remote: &str,
         local: &std::path::Path,
+        progress: ProgressFn<'_>,
+    ) -> Result<u64> {
+        self.download_at(remote, local, 0, progress).await
+    }
+
+    /// Copy the local file `local` to `remote`, creating or truncating it.
+    async fn upload(
+        &self,
+        local: &std::path::Path,
+        remote: &str,
+        progress: ProgressFn<'_>,
+    ) -> Result<u64> {
+        self.upload_at(local, remote, 0, progress).await
+    }
+
+    /// Download starting at byte `offset`: the first `offset` bytes of
+    /// `local` are kept and the rest is fetched (`0` starts afresh).
+    /// Progress counts from `offset`; returns the final size.
+    ///
+    /// Backends should stream and seek; the default reads the whole file
+    /// into memory and rewrites it.
+    async fn download_at(
+        &self,
+        remote: &str,
+        local: &std::path::Path,
+        _offset: u64,
         progress: ProgressFn<'_>,
     ) -> Result<u64> {
         let data = self.read_file(remote).await?;
@@ -67,18 +92,28 @@ pub trait RemoteFs: Send + Sync {
         Ok(data.len() as u64)
     }
 
-    /// Copy the local file `local` to `remote`, creating or truncating it.
-    /// Backends should stream; the default reads it all into memory first.
-    async fn upload(
+    /// Upload starting at byte `offset`: the remote file is assumed to
+    /// hold the first `offset` bytes of `local` already (`0` truncates and
+    /// starts afresh). Progress counts from `offset`; returns the final size.
+    ///
+    /// Backends should stream and append; the default reads the whole file
+    /// into memory and rewrites it.
+    async fn upload_at(
         &self,
         local: &std::path::Path,
         remote: &str,
+        _offset: u64,
         progress: ProgressFn<'_>,
     ) -> Result<u64> {
         let data = std::fs::read(local)?;
         self.write_file(remote, &data).await?;
         progress(data.len() as u64);
         Ok(data.len() as u64)
+    }
+
+    /// How many transfers may run on this session at once.
+    fn parallel_transfers(&self) -> usize {
+        1
     }
 }
 

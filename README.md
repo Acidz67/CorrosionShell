@@ -28,8 +28,7 @@ TLS, scaled to the tab, with mouse and keyboard). See
 * Upload with the toolbar button or by dragging files and folders from your
   file manager onto the panel. Download, rename, delete (folders
   recursively), new folder, copy path, "Open terminal here" from the
-  right-click menu. Transfers stream with a progress bar and can be
-  cancelled.
+  right-click menu. Uploads and downloads go into a transfer queue (below).
 * Keys: Ctrl+Shift+E show/hide the panel (or the folder button in the header
   bar), Backspace parent folder, F2 rename, Delete delete, F5 refresh,
   Ctrl+H hidden files. Drag the divider to resize it.
@@ -51,6 +50,27 @@ button in the file panel's toolbar.
 * The left side watches its folder, so downloads appear as they finish.
 * If the session disconnects, the transfer tab waits and picks the
   connection up again when you reconnect.
+
+## Transfer queue
+
+![Transfer queue: one row per file with progress, speed and time left](docs/img/transfer-queue.png)
+
+Every upload and download, from a transfer tab or a file panel, joins that
+panel's queue. Keep adding files while others copy; folders are expanded
+into one row per file.
+
+* The strip at the bottom shows the overall progress, speed and time left.
+  Its buttons pause or resume everything, retry failed files, open the
+  queue, and cancel everything.
+* In the queue, each file has its own progress bar, speed and time left,
+  and can be paused, resumed, retried or cancelled on its own.
+* Pausing stops a file where it is. Resuming and retrying carry on from that
+  byte instead of starting over (SFTP seeks, FTP uses `REST` and `APPE`).
+* SFTP copies up to three files at once on the session's connection; FTP
+  copies one at a time on its own login, so browsing stays quick.
+* If the connection drops, running files wait and carry on by themselves
+  once the session reconnects. Cancelling a file deletes the part copied so
+  far.
 
 ## Planned features
 
