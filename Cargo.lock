@@ -553,6 +553,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "corrosion-nettools"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "libc",
+ "nix",
+ "socket2",
+ "tokio",
+]
+
+[[package]]
 name = "corrosion-rdp"
 version = "0.1.0"
 dependencies = [
@@ -608,6 +619,7 @@ dependencies = [
  "async-trait",
  "corrosion-core",
  "corrosion-ftp",
+ "corrosion-nettools",
  "corrosion-rdp",
  "corrosion-ssh",
  "corrosion-store",
@@ -2367,6 +2379,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

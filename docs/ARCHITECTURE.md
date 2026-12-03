@@ -79,11 +79,14 @@ crates/
   ssh/    corrosion-ssh    SshConnection, ShellChannel, SftpFs (RemoteFs).
   ftp/    corrosion-ftp    FtpFs (RemoteFs), plain or explicit TLS.
   rdp/    corrosion-rdp    connect() -> RdpSession: TLS + NLA, frames, input.
+  nettools/ corrosion-nettools  Ping (ICMP ping sockets, TCP fallback),
+                           TCP connect port scan, DNS, local network info.
   app/    corrosionshell   GTK4 binary: window, tabs, sidebar,
                            terminal, editor, file browser.
 ```
 
-Dependency direction is strictly `app -> {store, ssh, ftp, rdp} -> core`.
+Dependency direction is strictly `app -> {store, ssh, ftp, rdp} -> core`
+(`nettools` stands alone: it needs no session model).
 Protocol crates never depend on GTK, so they can be tested headless and
 reused by a future CLI.
 
@@ -152,8 +155,18 @@ AdwApplicationWindow
             ├── SFTP/FTP tab: file browser
             ├── Transfer tab: [ local files | ⇄ | remote FilePanel ] on the session's connection
             ├── Editor tab: GtkSourceView (save = upload)
-            └── RDP tab: framebuffer widget (GdkMemoryTexture)
+            ├── RDP tab: framebuffer widget (GdkMemoryTexture)
+            └── Network tools tab: AdwViewStack [ ping | port scan | DNS | info ]
 ```
+
+Network tools (`app/src/nettools_tab.rs` on `corrosion-nettools`): ping
+uses Linux ping sockets (`SOCK_DGRAM` + `IPPROTO_ICMP`), which need no root
+when the user's group is in `net.ipv4.ping_group_range` (the default on
+current desktop distributions); otherwise it times TCP handshakes. The port
+scanner does full TCP connects, 128 at a time, so it needs no privileges
+either. Interface data comes from `getifaddrs` and `/sys/class/net`,
+gateways from `/proc/net/route` and `ipv6_route`, DNS servers from
+`resolv.conf` (following systemd-resolved to its upstream list).
 
 SSH file panel (`app/src/file_panel.rs`, done): a `GtkListView` over a
 `gio::ListStore`, beside the terminal in a `GtkPaned`. It follows the
