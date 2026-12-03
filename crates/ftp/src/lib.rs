@@ -10,6 +10,7 @@
 //! transparently when it has gone away.
 
 use std::future::Future;
+use std::io::SeekFrom;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,7 +21,7 @@ use suppaftp::list::{File, ListParser, PosixPexQuery};
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
 use suppaftp::types::FileType;
 use suppaftp::{FtpError, Status};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 use tracing::{debug, warn};
@@ -129,18 +130,31 @@ impl FtpFs {
     where
         F: for<'a> FnOnce(&'a mut Stream) -> OpFuture<'a, T>,
     {
-        let mut conn = self.live().await?;
-        let Some(stream) = conn.stream.as_mut() else {
-            return Err(Error::Connect("not connected".into()));
-        };
-        let r = f(stream).await;
-        conn.last_used = Instant::now();
-        if let Err(e) = &r
-            && is_fatal(e)
-        {
-            conn.stream = None;
-        }
+        let (mut conn, mut stream) = self.checkout().await?;
+        let r = f(&mut stream).await;
+        Self::checkin(&mut conn, stream, &r);
         r.map_err(map_err)
+    }
+
+    /// Lock the session and take its control connection out of the slot
+    /// while an operation runs. If the operation is abandoned midway (a
+    /// paused or cancelled transfer), the half-used connection is dropped
+    /// with it and the next operation logs in afresh, instead of reading
+    /// the leftover replies of the old transfer.
+    async fn checkout(&self) -> Result<(MutexGuard<'_, Conn>, Stream)> {
+        let mut conn = self.live().await?;
+        match conn.stream.take() {
+            Some(s) => Ok((conn, s)),
+            None => Err(Error::Connect("not connected".into())),
+        }
+    }
+
+    /// Put the control connection back after an operation, unless it broke.
+    fn checkin<T>(conn: &mut Conn, stream: Stream, r: &std::result::Result<T, FtpError>) {
+        conn.last_used = Instant::now();
+        if !matches!(r, Err(e) if is_fatal(e)) {
+            conn.stream = Some(stream);
+        }
     }
 }
 
@@ -396,21 +410,33 @@ impl RemoteFs for FtpFs {
             .await
     }
 
-    async fn download(
+    async fn download_at(
         &self,
         remote: &str,
         local: &std::path::Path,
+        offset: u64,
         progress: ProgressFn<'_>,
     ) -> Result<u64> {
-        let mut dst = tokio::fs::File::create(local).await?;
-        let mut conn = self.live().await?;
-        let Some(s) = conn.stream.as_mut() else {
-            return Err(Error::Connect("not connected".into()));
+        let mut dst = if offset == 0 {
+            tokio::fs::File::create(local).await?
+        } else {
+            let mut f = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(local)
+                .await?;
+            f.set_len(offset).await?;
+            f.seek(SeekFrom::Start(offset)).await?;
+            f
         };
+        let (mut conn, mut s) = self.checkout().await?;
         let result: std::result::Result<u64, FtpError> = async {
+            if offset > 0 {
+                s.resume_transfer(to_usize(offset)?).await?;
+            }
             let mut src = s.retr_as_stream(remote).await?;
             let mut buf = vec![0u8; CHUNK];
-            let mut total = 0u64;
+            let mut total = offset;
+            progress(total);
             loop {
                 let n = src
                     .read(&mut buf)
@@ -430,30 +456,32 @@ impl RemoteFs for FtpFs {
             Ok(total)
         }
         .await;
-        conn.last_used = Instant::now();
-        if let Err(e) = &result
-            && is_fatal(e)
-        {
-            conn.stream = None;
-        }
+        Self::checkin(&mut conn, s, &result);
         result.map_err(map_err)
     }
 
-    async fn upload(
+    async fn upload_at(
         &self,
         local: &std::path::Path,
         remote: &str,
+        offset: u64,
         progress: ProgressFn<'_>,
     ) -> Result<u64> {
         let mut src = tokio::fs::File::open(local).await?;
-        let mut conn = self.live().await?;
-        let Some(s) = conn.stream.as_mut() else {
-            return Err(Error::Connect("not connected".into()));
-        };
+        if offset > 0 {
+            src.seek(SeekFrom::Start(offset)).await?;
+        }
+        let (mut conn, mut s) = self.checkout().await?;
         let result: std::result::Result<u64, FtpError> = async {
-            let mut dst = s.put_with_stream(remote).await?;
+            // APPE continues where the partial upload stopped; STOR starts over.
+            let mut dst = if offset > 0 {
+                s.append_with_stream(remote).await?
+            } else {
+                s.put_with_stream(remote).await?
+            };
             let mut buf = vec![0u8; CHUNK];
-            let mut total = 0u64;
+            let mut total = offset;
+            progress(total);
             loop {
                 let n = src
                     .read(&mut buf)
@@ -472,14 +500,15 @@ impl RemoteFs for FtpFs {
             Ok(total)
         }
         .await;
-        conn.last_used = Instant::now();
-        if let Err(e) = &result
-            && is_fatal(e)
-        {
-            conn.stream = None;
-        }
+        Self::checkin(&mut conn, s, &result);
         result.map_err(map_err)
     }
+}
+
+fn to_usize(n: u64) -> std::result::Result<usize, FtpError> {
+    usize::try_from(n).map_err(|_| {
+        FtpError::ConnectionError(std::io::Error::other("offset too large for this platform"))
+    })
 }
 
 #[cfg(test)]

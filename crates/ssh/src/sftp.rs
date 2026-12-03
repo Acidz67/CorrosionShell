@@ -1,11 +1,12 @@
+use std::io::SeekFrom;
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use corrosion_core::{DirEntry, EntryKind, Error, ProgressFn, RemoteFs, Result};
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::protocol::{FileAttributes, StatusCode};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 /// Chunk size for streamed transfers.
 const CHUNK: usize = 256 * 1024;
@@ -106,19 +107,33 @@ impl RemoteFs for SftpFs {
         Ok(self.session.metadata(path).await.map_err(map_err)?.len())
     }
 
-    /// Stream the remote file at `remote` into the local file `local`,
-    /// calling `progress` with the running byte count. Unlike
-    /// [`RemoteFs::read_file`] this never holds the whole file in memory.
-    async fn download(
+    /// Stream the remote file at `remote` into the local file `local`
+    /// from byte `offset` on, calling `progress` with the running byte
+    /// count. Unlike [`RemoteFs::read_file`] this never holds the whole
+    /// file in memory.
+    async fn download_at(
         &self,
         remote: &str,
         local: &std::path::Path,
+        offset: u64,
         progress: ProgressFn<'_>,
     ) -> Result<u64> {
         let mut src = self.session.open(remote).await.map_err(map_err)?;
-        let mut dst = tokio::fs::File::create(local).await?;
+        let mut dst = if offset == 0 {
+            tokio::fs::File::create(local).await?
+        } else {
+            let mut f = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(local)
+                .await?;
+            f.set_len(offset).await?;
+            f.seek(SeekFrom::Start(offset)).await?;
+            src.seek(SeekFrom::Start(offset)).await?;
+            f
+        };
         let mut buf = vec![0u8; CHUNK];
-        let mut total = 0u64;
+        let mut total = offset;
+        progress(total);
         loop {
             let n = src.read(&mut buf).await?;
             if n == 0 {
@@ -133,17 +148,31 @@ impl RemoteFs for SftpFs {
         Ok(total)
     }
 
-    /// Stream the local file `local` to `remote`, creating or truncating it.
-    async fn upload(
+    /// Stream the local file `local` to `remote` from byte `offset` on;
+    /// at `0` the remote file is created or truncated.
+    async fn upload_at(
         &self,
         local: &std::path::Path,
         remote: &str,
+        offset: u64,
         progress: ProgressFn<'_>,
     ) -> Result<u64> {
         let mut src = tokio::fs::File::open(local).await?;
-        let mut dst = self.session.create(remote).await.map_err(map_err)?;
+        let mut dst = if offset == 0 {
+            self.session.create(remote).await.map_err(map_err)?
+        } else {
+            let mut f = self
+                .session
+                .open_with_flags(remote, OpenFlags::WRITE)
+                .await
+                .map_err(map_err)?;
+            f.seek(SeekFrom::Start(offset)).await?;
+            src.seek(SeekFrom::Start(offset)).await?;
+            f
+        };
         let mut buf = vec![0u8; CHUNK];
-        let mut total = 0u64;
+        let mut total = offset;
+        progress(total);
         loop {
             let n = src.read(&mut buf).await?;
             if n == 0 {
@@ -155,6 +184,12 @@ impl RemoteFs for SftpFs {
         }
         dst.shutdown().await?;
         Ok(total)
+    }
+
+    /// SFTP multiplexes requests on one channel, so a few files can move
+    /// at once.
+    fn parallel_transfers(&self) -> usize {
+        3
     }
 
     async fn set_permissions(&self, path: &str, mode: u32) -> Result<()> {

@@ -114,6 +114,45 @@ async fn browse_edit_and_transfer() {
         .unwrap();
     assert_eq!(got, big.len() as u64);
     assert_eq!(std::fs::read(&local_dst).unwrap(), big);
+
+    // Resume a download and an upload from partway (REST / APPE). The
+    // stale tail past the offset must not survive.
+    let cut = 1_234_567usize;
+    std::fs::write(&local_dst, [&big[..cut], b"stale tail"].concat()).unwrap();
+    let first = std::sync::Mutex::new(None);
+    let got = transfers
+        .download_at("/docs/big.bin", &local_dst, cut as u64, &|n| {
+            first.lock().unwrap().get_or_insert(n);
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, big.len() as u64);
+    assert_eq!(*first.lock().unwrap(), Some(cut as u64));
+    assert_eq!(std::fs::read(&local_dst).unwrap(), big);
+    fs.write_file("/docs/part.bin", &big[..cut]).await.unwrap();
+    let sent = transfers
+        .upload_at(&local_src, "/docs/part.bin", cut as u64, &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(sent, big.len() as u64);
+    assert_eq!(fs.read_file("/docs/part.bin").await.unwrap(), big);
+    fs.remove_file("/docs/part.bin").await.unwrap();
+
+    // A transfer abandoned midway (paused or cancelled) leaves the session
+    // usable: the half-used connection is replaced on the next call.
+    let started = tokio::sync::Notify::new();
+    let on_progress = |_| started.notify_one();
+    tokio::select! {
+        _ = transfers.download("/docs/big.bin", &local_dst, &on_progress) => {}
+        _ = started.notified() => {}
+    }
+    assert_eq!(transfers.list_dir("/docs").await.unwrap().len(), 2);
+    let got = transfers
+        .download("/docs/big.bin", &local_dst, &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(got, big.len() as u64);
+    assert_eq!(std::fs::read(&local_dst).unwrap(), big);
     let _ = std::fs::remove_file(local_src);
     let _ = std::fs::remove_file(local_dst);
 

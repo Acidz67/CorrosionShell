@@ -17,6 +17,7 @@ mod rdp_tab;
 mod remote;
 mod sidebar;
 mod terminal;
+mod transfer_queue;
 mod transfer_tab;
 mod window;
 

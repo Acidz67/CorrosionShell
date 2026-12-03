@@ -14,7 +14,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -24,6 +24,7 @@ use corrosion_core::{DirEntry, EntryKind, Error, RemoteFs};
 use gtk::{gdk, gio, glib};
 
 use crate::editor;
+use crate::transfer_queue::{DownloadItem, Event as TransferEvent, TransferQueue, safe_local_name};
 
 /// Largest file opened in the editor; bigger ones should be downloaded.
 const MAX_EDIT_SIZE: u64 = 8 * 1024 * 1024;
@@ -33,28 +34,6 @@ const MAX_EDIT_SIZE: u64 = 8 * 1024 * 1024;
 struct Item {
     entry: DirEntry,
     path: String,
-}
-
-/// Progress reports from a transfer running on the tokio runtime.
-enum Progress {
-    File { name: String, size: u64 },
-    Bytes(u64),
-}
-
-/// Sends [`Progress`] from tokio to the GTK main loop.
-#[derive(Clone)]
-struct Reporter(async_channel::Sender<Progress>);
-
-impl Reporter {
-    fn file(&self, name: &str, size: u64) {
-        let _ = self.0.try_send(Progress::File {
-            name: name.to_owned(),
-            size,
-        });
-    }
-    fn bytes(&self, n: u64) {
-        let _ = self.0.try_send(Progress::Bytes(n));
-    }
 }
 
 /// `cd`s the tab's terminal into a folder.
@@ -69,14 +48,9 @@ pub struct FilePanel {
     stack: gtk::Stack,
     placeholder: adw::StatusPage,
     follow: gtk::ToggleButton,
-    transfer: gtk::Revealer,
-    transfer_label: gtk::Label,
-    transfer_bar: gtk::ProgressBar,
-    transfer_task: RefCell<Option<tokio::task::AbortHandle>>,
+    /// Uploads and downloads started here.
+    queue: Rc<TransferQueue>,
     fs: RefCell<Option<Arc<dyn RemoteFs>>>,
-    /// Separate session for long transfers (FTP can only do one thing at a
-    /// time per connection). Falls back to `fs`.
-    transfer_fs: RefCell<Option<Arc<dyn RemoteFs>>>,
     cwd: RefCell<Option<String>>,
     home: RefCell<Option<String>>,
     show_hidden: Cell<bool>,
@@ -92,7 +66,7 @@ pub struct FilePanel {
     /// Set by tabs that can open a side-by-side transfer tab.
     open_transfer: RefCell<Option<Box<dyn Fn()>>>,
     transfer_button: gtk::Button,
-    /// Called after every upload or download, whatever its outcome.
+    /// Called when a batch of uploads and downloads ends, whatever its outcome.
     transfer_finished: RefCell<Vec<Box<dyn Fn()>>>,
 }
 
@@ -169,33 +143,7 @@ impl FilePanel {
         stack.add_named(&placeholder, Some("placeholder"));
         stack.set_visible_child_name("placeholder");
 
-        let transfer_label = gtk::Label::builder()
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .hexpand(true)
-            .css_classes(["caption"])
-            .build();
-        let transfer_bar = gtk::ProgressBar::new();
-        let cancel = gtk::Button::builder()
-            .icon_name("process-stop-symbolic")
-            .tooltip_text("Cancel transfer")
-            .css_classes(["flat", "circular"])
-            .valign(gtk::Align::Center)
-            .build();
-        let transfer_text = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        transfer_text.append(&transfer_label);
-        transfer_text.append(&transfer_bar);
-        let transfer_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        transfer_box.set_margin_start(8);
-        transfer_box.set_margin_end(4);
-        transfer_box.set_margin_top(6);
-        transfer_box.set_margin_bottom(6);
-        transfer_box.append(&transfer_text);
-        transfer_box.append(&cancel);
-        let transfer = gtk::Revealer::builder()
-            .child(&transfer_box)
-            .transition_type(gtk::RevealerTransitionType::SlideUp)
-            .build();
+        let queue = TransferQueue::new();
 
         let transfer_button = gtk::Button::builder()
             .icon_name("view-dual-symbolic")
@@ -215,7 +163,7 @@ impl FilePanel {
         content.append(&path_row);
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         content.append(&stack);
-        content.append(&transfer);
+        content.append(queue.widget());
         if has_terminal {
             content.set_width_request(180);
         }
@@ -232,12 +180,8 @@ impl FilePanel {
             stack,
             placeholder,
             follow,
-            transfer,
-            transfer_label,
-            transfer_bar,
-            transfer_task: RefCell::default(),
+            queue: queue.clone(),
             fs: RefCell::default(),
-            transfer_fs: RefCell::default(),
             cwd: RefCell::default(),
             home: RefCell::default(),
             show_hidden: Cell::new(false),
@@ -274,11 +218,9 @@ impl FilePanel {
         });
 
         let weak = Rc::downgrade(&panel);
-        cancel.connect_clicked(move |_| {
-            if let Some(p) = weak.upgrade()
-                && let Some(task) = p.transfer_task.take()
-            {
-                task.abort();
+        queue.connect_event(move |e| {
+            if let Some(p) = weak.upgrade() {
+                p.transfer_event(e);
             }
         });
 
@@ -336,12 +278,10 @@ impl FilePanel {
         fs: Option<Arc<dyn RemoteFs>>,
         transfer_fs: Option<Arc<dyn RemoteFs>>,
     ) {
-        self.transfer_fs.replace(transfer_fs);
+        // Transfers use the separate session when there is one (FTP can
+        // only do one thing at a time per connection).
+        self.queue.set_fs(transfer_fs.or_else(|| fs.clone()));
         self.load_gen.set(self.load_gen.get() + 1);
-        if let Some(task) = self.transfer_task.take() {
-            task.abort();
-        }
-        self.transfer.set_reveal_child(false);
         let connected = fs.is_some();
         self.fs.replace(fs.clone());
         self.set_sensitive(connected);
@@ -534,10 +474,6 @@ impl FilePanel {
 
     fn fs(&self) -> Option<Arc<dyn RemoteFs>> {
         self.fs.borrow().clone()
-    }
-
-    fn transfer_fs(&self) -> Option<Arc<dyn RemoteFs>> {
-        self.transfer_fs.borrow().clone().or_else(|| self.fs())
     }
 
     fn cwd(&self) -> Option<String> {
@@ -935,21 +871,11 @@ impl FilePanel {
         });
     }
 
-    /// Upload local files and folders into the current folder.
+    /// Queue local files and folders for upload into the current folder.
     pub fn upload(self: &Rc<Self>, paths: Vec<PathBuf>) {
-        let Some(dir) = self.cwd() else { return };
-        let label = match paths.as_slice() {
-            [one] => format!("Uploading {}", file_name(one)),
-            many => format!("Uploading {} items", many.len()),
-        };
-        self.transfer_job(label, move |fs, rep| async move {
-            let mut count = 0;
-            for path in paths {
-                let remote = join(&dir, &file_name(&path));
-                count += upload_tree(&*fs, &path, &remote, &rep).await?;
-            }
-            Ok(count)
-        });
+        if let Some(dir) = self.cwd() {
+            self.queue.upload(paths, dir);
+        }
     }
 
     fn ask_download(self: &Rc<Self>) {
@@ -991,95 +917,58 @@ impl FilePanel {
         }
     }
 
-    /// Download `items` either to `target` (one file) or into `into`.
+    /// Queue `items` for download, either to `target` (one file) or into
+    /// the folder `into`.
     fn download(self: &Rc<Self>, items: Vec<Item>, target: Option<PathBuf>, into: Option<PathBuf>) {
-        let label = match items.as_slice() {
-            [one] => format!("Downloading {}", one.entry.name),
-            many => format!("Downloading {} items", many.len()),
-        };
-        self.transfer_job(label, move |fs, rep| async move {
-            let mut count = 0;
-            for item in items {
+        let items = items
+            .into_iter()
+            .filter_map(|item| {
                 let local = match (&target, &into) {
                     (Some(t), _) => t.clone(),
                     (None, Some(dir)) => dir.join(safe_local_name(&item.entry.name)),
-                    (None, None) => continue,
+                    (None, None) => return None,
                 };
-                count += download_tree(&*fs, &item.path, item.entry.kind, &local, &rep).await?;
-            }
-            Ok(count)
-        });
+                Some(DownloadItem {
+                    remote: item.path,
+                    kind: item.entry.kind,
+                    size: item.entry.size,
+                    local,
+                })
+            })
+            .collect();
+        self.queue.download(items);
     }
 
-    /// Run a transfer with the progress strip shown; one at a time.
-    fn transfer_job<F, Fut>(self: &Rc<Self>, label: String, job: F)
-    where
-        F: FnOnce(Arc<dyn RemoteFs>, Reporter) -> Fut,
-        Fut: Future<Output = Result<usize, Error>> + Send + 'static,
-    {
-        let Some(fs) = self.transfer_fs() else { return };
-        if self.transfer_task.borrow().is_some() {
-            self.toast("Wait for the current transfer to finish");
-            return;
-        }
-        let (tx, rx) = async_channel::bounded(64);
-        let task = crate::runtime().spawn(job(fs, Reporter(tx)));
-        self.transfer_task.replace(Some(task.abort_handle()));
-        self.transfer_label.set_text(&label);
-        self.transfer_bar.set_fraction(0.0);
-        self.transfer.set_reveal_child(true);
-
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let mut size = 0u64;
-            let mut name = String::new();
-            while let Ok(msg) = rx.recv().await {
-                let Some(p) = weak.upgrade() else { return };
-                match msg {
-                    Progress::File { name: n, size: s } => {
-                        name = n;
-                        size = s;
-                        p.transfer_bar.set_fraction(0.0);
-                    }
-                    Progress::Bytes(done) => {
-                        if size > 0 {
-                            p.transfer_bar.set_fraction(done as f64 / size as f64);
-                        }
-                        p.transfer_label.set_text(&format!(
-                            "{name} · {} of {}",
-                            human_size(done),
-                            human_size(size)
-                        ));
-                    }
+    fn transfer_event(self: &Rc<Self>, event: TransferEvent) {
+        match event {
+            TransferEvent::Finished {
+                uploaded,
+                downloaded,
+                failed,
+            } => {
+                for f in self.transfer_finished.borrow().iter() {
+                    f();
                 }
+                let files = |n: usize| format!("{n} file{}", if n == 1 { "" } else { "s" });
+                let mut done = Vec::new();
+                if uploaded > 0 {
+                    done.push(format!("Uploaded {}", files(uploaded)));
+                }
+                if downloaded > 0 {
+                    done.push(format!("downloaded {}", files(downloaded)));
+                }
+                if failed > 0 {
+                    done.push(format!("{} failed", files(failed)));
+                }
+                if !done.is_empty() {
+                    let mut text = done.join(", ");
+                    text[..1].make_ascii_uppercase();
+                    self.toast(&text);
+                }
+                self.refresh();
             }
-        });
-
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let result = task.await;
-            let Some(p) = weak.upgrade() else { return };
-            p.transfer_task.replace(None);
-            p.transfer.set_reveal_child(false);
-            for f in p.transfer_finished.borrow().iter() {
-                f();
-            }
-            match result {
-                Ok(Ok(n)) => p.toast(&format!(
-                    "{} {n} file{}",
-                    if label.starts_with("Up") {
-                        "Uploaded"
-                    } else {
-                        "Downloaded"
-                    },
-                    if n == 1 { "" } else { "s" }
-                )),
-                Ok(Err(e)) => p.error("Transfer failed", &e),
-                Err(e) if e.is_cancelled() => p.toast("Transfer cancelled"),
-                Err(e) => p.toast(&format!("Transfer failed: {e}")),
-            }
-            p.refresh();
-        });
+            TransferEvent::Error(what, e) => self.error(&what, &e),
+        }
     }
 
     /// Ask for a single line of text.
@@ -1452,20 +1341,6 @@ pub fn parent(path: &str) -> String {
     }
 }
 
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "upload".into())
-}
-
-/// A remote name is not trusted as a local path component.
-fn safe_local_name(name: &str) -> String {
-    match name {
-        "" | "." | ".." => "_".into(),
-        n => n.replace(['/', '\0'], "_"),
-    }
-}
-
 /// Delete a file, link, or a folder with everything in it. Links to
 /// folders are removed as links, never followed.
 async fn remove_tree(fs: &dyn RemoteFs, path: &str, kind: EntryKind) -> Result<(), Error> {
@@ -1479,85 +1354,6 @@ async fn remove_tree(fs: &dyn RemoteFs, path: &str, kind: EntryKind) -> Result<(
         Box::pin(remove_tree(fs, &join(path, &e.name), e.kind)).await?;
     }
     fs.remove_dir(path).await
-}
-
-/// Download a file or folder; returns the number of files copied. Links to
-/// folders are skipped so a link loop cannot recurse forever.
-async fn download_tree(
-    fs: &dyn RemoteFs,
-    remote: &str,
-    kind: EntryKind,
-    local: &Path,
-    rep: &Reporter,
-) -> Result<usize, Error> {
-    match kind {
-        EntryKind::Dir => {
-            tokio::fs::create_dir_all(local).await?;
-            let mut count = 0;
-            for e in fs.list_dir(remote).await? {
-                if e.name == "." || e.name == ".." {
-                    continue;
-                }
-                count += Box::pin(download_tree(
-                    fs,
-                    &join(remote, &e.name),
-                    e.kind,
-                    &local.join(safe_local_name(&e.name)),
-                    rep,
-                ))
-                .await?;
-            }
-            Ok(count)
-        }
-        EntryKind::Symlink if fs.is_dir(remote).await.unwrap_or(false) => Ok(0),
-        _ => {
-            let size = fs.size(remote).await.unwrap_or(0);
-            rep.file(&remote_name(remote), size);
-            let r = rep.clone();
-            fs.download(remote, local, &move |n| r.bytes(n)).await?;
-            Ok(1)
-        }
-    }
-}
-
-/// Upload a local file or folder; returns the number of files copied.
-async fn upload_tree(
-    fs: &dyn RemoteFs,
-    local: &Path,
-    remote: &str,
-    rep: &Reporter,
-) -> Result<usize, Error> {
-    let meta = tokio::fs::symlink_metadata(local).await?;
-    if meta.is_dir() {
-        if let Err(e) = fs.create_dir(remote).await {
-            // Fine if it already exists.
-            if !fs.is_dir(remote).await.unwrap_or(false) {
-                return Err(e);
-            }
-        }
-        let mut count = 0;
-        let mut dir = tokio::fs::read_dir(local).await?;
-        while let Some(e) = dir.next_entry().await? {
-            let name = e.file_name().to_string_lossy().into_owned();
-            count += Box::pin(upload_tree(fs, &e.path(), &join(remote, &name), rep)).await?;
-        }
-        Ok(count)
-    } else if meta.is_file() || meta.file_type().is_symlink() {
-        let size = tokio::fs::metadata(local)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-        rep.file(&file_name(local), size);
-        let r = rep.clone();
-        fs.upload(local, remote, &move |n| r.bytes(n)).await?;
-        Ok(1)
-    } else {
-        Ok(0)
-    }
-}
-
-fn remote_name(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).to_owned()
 }
 
 /// Quote a path for a POSIX shell.
@@ -1598,8 +1394,6 @@ mod tests {
         assert_eq!(parent("/home/u/"), "/home");
         assert_eq!(parent("/home"), "/");
         assert_eq!(parent("/"), "/");
-        assert_eq!(safe_local_name(".."), "_");
-        assert_eq!(safe_local_name("a/b"), "a_b");
     }
 
     #[test]

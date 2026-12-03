@@ -205,8 +205,11 @@ is allowed for xrdp and older servers.
 2. **File browser.** Done: SFTP side panel in SSH tabs that follows the
    terminal's folder, streamed upload/download (drag and drop in), rename,
    delete, mkdir, open-in-editor with save-back, and standalone SFTP and
-   FTP/FTPS tabs. Still to do: a transfer queue, chmod UI, drag out to the
-   desktop, FTPS certificate trust prompt.
+   FTP/FTPS tabs, and a transfer queue per panel (`transfer_queue.rs`):
+   one entry per file, pause/resume from the byte reached
+   (`RemoteFs::download_at`/`upload_at`), retry, cancel, overall speed and
+   time left, waiting through reconnects. Still to do: chmod UI, drag out
+   to the desktop, FTPS certificate trust prompt.
 3. **RDP.** Done: IronRDP connection loop with NLA, certificate
    trust-on-first-use, framebuffer widget, mouse and keyboard,
    Ctrl+Alt+Del, reconnect. Still to do: clipboard, live resize (Display

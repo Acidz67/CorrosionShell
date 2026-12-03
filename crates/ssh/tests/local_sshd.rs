@@ -270,6 +270,26 @@ async fn login_shell_and_sftp_against_local_sshd() {
     assert_eq!(fs.size(&remote_big).await.unwrap(), big.len() as u64);
     fs.download(&remote_big, &local_dst, &|_| {}).await.unwrap();
     assert_eq!(std::fs::read(&local_dst).unwrap(), big);
+
+    // Resume from partway, as the transfer queue does after a pause. The
+    // stale tail past the offset must not survive.
+    let cut = 345_678usize;
+    std::fs::write(&local_dst, [&big[..cut], b"stale tail"].concat()).unwrap();
+    assert_eq!(
+        fs.download_at(&remote_big, &local_dst, cut as u64, &|_| {})
+            .await
+            .unwrap(),
+        big.len() as u64
+    );
+    assert_eq!(std::fs::read(&local_dst).unwrap(), big);
+    fs.write_file(&remote_big, &big[..cut]).await.unwrap();
+    assert_eq!(
+        fs.upload_at(&local_src, &remote_big, cut as u64, &progress)
+            .await
+            .unwrap(),
+        big.len() as u64
+    );
+    assert_eq!(fs.read_file(&remote_big).await.unwrap(), big);
     conn.disconnect().await.unwrap();
 
     // 3. Known key: connects without asking.
