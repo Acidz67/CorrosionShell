@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use corrosion_core::SessionProfile;
+use corrosion_core::{SessionProfile, Tunnel};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -24,13 +24,16 @@ pub enum ProfileStoreError {
 struct SessionsFile {
     #[serde(default, rename = "session")]
     sessions: Vec<SessionProfile>,
+    #[serde(default, rename = "tunnel", skip_serializing_if = "Vec::is_empty")]
+    tunnels: Vec<Tunnel>,
 }
 
-/// In-memory list of saved sessions, backed by a TOML file.
+/// In-memory list of saved sessions and tunnels, backed by a TOML file.
 #[derive(Debug)]
 pub struct ProfileStore {
     path: PathBuf,
     profiles: Vec<SessionProfile>,
+    tunnels: Vec<Tunnel>,
 }
 
 impl ProfileStore {
@@ -44,12 +47,16 @@ impl ProfileStore {
     /// Load from `path`, starting empty if the file does not exist yet.
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, ProfileStoreError> {
         let path = path.into();
-        let profiles = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str::<SessionsFile>(&text)?.sessions,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        let file = match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str::<SessionsFile>(&text)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SessionsFile::default(),
             Err(source) => return Err(ProfileStoreError::Io { path, source }),
         };
-        Ok(Self { path, profiles })
+        Ok(Self {
+            path,
+            profiles: file.sessions,
+            tunnels: file.tunnels,
+        })
     }
 
     /// An empty store that will be written to `path` on [`save`](Self::save).
@@ -57,6 +64,7 @@ impl ProfileStore {
         Self {
             path: path.into(),
             profiles: Vec::new(),
+            tunnels: Vec::new(),
         }
     }
 
@@ -71,6 +79,7 @@ impl ProfileStore {
         }
         let text = toml::to_string_pretty(&SessionsFile {
             sessions: self.profiles.clone(),
+            tunnels: self.tunnels.clone(),
         })?;
         let tmp = self.path.with_extension("toml.tmp");
         std::fs::write(&tmp, text).map_err(io)?;
@@ -101,11 +110,37 @@ impl ProfileStore {
         let idx = self.profiles.iter().position(|p| p.id == id)?;
         Some(self.profiles.remove(idx))
     }
+
+    /// The jump hosts to reach `profile`, outermost first.
+    pub fn jump_chain(&self, profile: &SessionProfile) -> Result<Vec<SessionProfile>, String> {
+        profile.jump_chain(|id| self.get(id))
+    }
+
+    pub fn tunnels(&self) -> &[Tunnel] {
+        &self.tunnels
+    }
+
+    pub fn tunnel(&self, id: Uuid) -> Option<&Tunnel> {
+        self.tunnels.iter().find(|t| t.id == id)
+    }
+
+    /// Insert a new tunnel or replace the one with the same id.
+    pub fn upsert_tunnel(&mut self, tunnel: Tunnel) {
+        match self.tunnels.iter_mut().find(|t| t.id == tunnel.id) {
+            Some(existing) => *existing = tunnel,
+            None => self.tunnels.push(tunnel),
+        }
+    }
+
+    pub fn remove_tunnel(&mut self, id: Uuid) -> Option<Tunnel> {
+        let idx = self.tunnels.iter().position(|t| t.id == id)?;
+        Some(self.tunnels.remove(idx))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use corrosion_core::{AuthMethod, Protocol};
+    use corrosion_core::{AuthMethod, Protocol, TunnelKind};
 
     use super::*;
 
@@ -123,11 +158,21 @@ mod tests {
             key_path: "/home/me/.ssh/id_ed25519".into(),
         };
         p.group = Some("Work/Prod".into());
+        let bastion = SessionProfile::new("bastion", Protocol::Ssh, "gw.example.com");
+        p.jump_host = Some(bastion.id);
+        store.upsert(bastion.clone());
         store.upsert(p.clone());
+        let mut t = Tunnel::new(TunnelKind::Local, p.id);
+        t.listen_port = 15432;
+        t.target_host = "db".into();
+        t.target_port = 5432;
+        store.upsert_tunnel(t.clone());
         store.save().unwrap();
 
         let reloaded = ProfileStore::load(&path).unwrap();
-        assert_eq!(reloaded.profiles(), &[p]);
+        assert_eq!(reloaded.profiles(), &[bastion.clone(), p.clone()]);
+        assert_eq!(reloaded.tunnels(), &[t]);
+        assert_eq!(reloaded.jump_chain(&p).unwrap(), vec![bastion]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::auth::{AuthOutcome, KbdInteractiveResponder, KbdPrompt, LoadedKey, methods};
+use crate::forward::{self, ForwardStats, RemoteForwards};
 use crate::hostkey::{self, HostKeyInfo, HostKeyStatus, HostKeyVerifier};
 use crate::sftp::SftpFs;
 use crate::shell::{ShellChannel, ShellEvent};
@@ -49,6 +50,8 @@ struct Handler {
     known_hosts: PathBuf,
     verifier: Arc<dyn HostKeyVerifier>,
     rejection: Arc<Mutex<Option<Rejection>>>,
+    /// Active remote forwards, by the port bound on the server.
+    remote_forwards: RemoteForwards,
 }
 
 impl Handler {
@@ -102,6 +105,45 @@ impl client::Handler for Handler {
             }
         }
     }
+
+    /// The server opened a channel for one of our remote forwards.
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        originator_address: &str,
+        originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let target = self
+            .remote_forwards
+            .lock()
+            .unwrap()
+            .get(&connected_port)
+            .cloned();
+        let Some((host, port, stats)) = target else {
+            warn!(
+                "server forwarded {connected_address}:{connected_port}, which we did not ask for"
+            );
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        debug!(
+            "remote forward {connected_address}:{connected_port} from {originator_address}:{originator_port} -> {host}:{port}"
+        );
+        reply.accept().await;
+        tokio::spawn(forward::bridge_to_local(
+            channel.into_stream(),
+            host,
+            port,
+            stats,
+        ));
+        Ok(())
+    }
 }
 
 /// An SSH connection that can host several channels. After
@@ -111,7 +153,13 @@ pub struct SshConnection {
     handle: client::Handle<Handler>,
     host: String,
     authenticated: bool,
+    /// The jump host this connection runs through, kept alive with it.
+    via: Option<Arc<SshConnection>>,
+    remote_forwards: RemoteForwards,
 }
+
+/// A TCP connection carried over SSH (a `direct-tcpip` channel).
+pub type TcpChannel = russh::ChannelStream<client::Msg>;
 
 impl SshConnection {
     /// Open the TCP connection, run the key exchange and verify the host key.
@@ -120,6 +168,57 @@ impl SshConnection {
         opts: &ConnectOptions,
         verifier: Arc<dyn HostKeyVerifier>,
     ) -> Result<Self> {
+        let host = opts.host.clone();
+        let tcp = tokio::time::timeout(
+            opts.connect_timeout,
+            tokio::net::TcpStream::connect((host.as_str(), opts.port)),
+        )
+        .await
+        .map_err(|_| Error::Connect(format!("timed out connecting to {host}:{}", opts.port)))?
+        .map_err(|e| Error::Connect(format!("{host}:{}: {e}", opts.port)))?;
+        let _ = tcp.set_nodelay(true);
+        Self::handshake(opts, verifier, tcp, None).await
+    }
+
+    /// Like [`connect`](Self::connect), but reach the server through the
+    /// already authenticated `jump` connection (OpenSSH `ProxyJump`). The
+    /// host key is still checked against `opts.host`, end to end. `jump`
+    /// stays open for as long as the new connection does.
+    pub async fn connect_via(
+        opts: &ConnectOptions,
+        verifier: Arc<dyn HostKeyVerifier>,
+        jump: Arc<SshConnection>,
+    ) -> Result<Self> {
+        let host = opts.host.clone();
+        let stream = tokio::time::timeout(
+            opts.connect_timeout,
+            jump.open_direct_tcpip(&host, opts.port, "127.0.0.1", 0),
+        )
+        .await
+        .map_err(|_| {
+            Error::Connect(format!(
+                "timed out reaching {host}:{} through {}",
+                opts.port, jump.host
+            ))
+        })?
+        .map_err(|e| {
+            Error::Connect(format!(
+                "jump host {} could not reach {host}:{}: {e}",
+                jump.host, opts.port
+            ))
+        })?;
+        Self::handshake(opts, verifier, stream, Some(jump)).await
+    }
+
+    async fn handshake<S>(
+        opts: &ConnectOptions,
+        verifier: Arc<dyn HostKeyVerifier>,
+        stream: S,
+        via: Option<Arc<SshConnection>>,
+    ) -> Result<Self>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let config = Arc::new(client::Config {
             inactivity_timeout: None,
             keepalive_interval: Some(Duration::from_secs(30)),
@@ -132,25 +231,18 @@ impl SshConnection {
             .or_else(hostkey::default_known_hosts)
             .ok_or_else(|| Error::Connect("no home directory for known_hosts".into()))?;
         let rejection = Arc::new(Mutex::new(None));
+        let remote_forwards = RemoteForwards::default();
         let handler = Handler {
             host: opts.host.clone(),
             port: opts.port,
             known_hosts: known_hosts.clone(),
             verifier,
             rejection: rejection.clone(),
+            remote_forwards: remote_forwards.clone(),
         };
 
         let host = opts.host.clone();
-        let tcp = tokio::time::timeout(
-            opts.connect_timeout,
-            tokio::net::TcpStream::connect((host.as_str(), opts.port)),
-        )
-        .await
-        .map_err(|_| Error::Connect(format!("timed out connecting to {host}:{}", opts.port)))?
-        .map_err(|e| Error::Connect(format!("{host}:{}: {e}", opts.port)))?;
-        let _ = tcp.set_nodelay(true);
-
-        let handle = client::connect_stream(config, tcp, handler)
+        let handle = client::connect_stream(config, stream, handler)
             .await
             .map_err(|e| {
                 let rejected = rejection.lock().unwrap().take();
@@ -173,7 +265,80 @@ impl SshConnection {
             handle,
             host,
             authenticated: false,
+            via,
+            remote_forwards,
         })
+    }
+
+    /// Whether the connection (or a jump host under it) has gone away.
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed() || self.via.as_ref().is_some_and(|v| v.is_closed())
+    }
+
+    /// Open a TCP connection to `host:port` from the server (what `ssh -L`
+    /// and `ssh -D` do for each client). `originator` is reported to the
+    /// server as the connecting client.
+    pub async fn open_direct_tcpip(
+        &self,
+        host: &str,
+        port: u16,
+        originator_addr: &str,
+        originator_port: u16,
+    ) -> Result<TcpChannel> {
+        self.ensure_authenticated()?;
+        let channel = self
+            .handle
+            .channel_open_direct_tcpip(host, port.into(), originator_addr, originator_port.into())
+            .await
+            .map_err(proto)?;
+        Ok(channel.into_stream())
+    }
+
+    /// Ask the server to listen on `bind_host:bind_port` and send each
+    /// connection back to us, to be passed on to `target_host:target_port`
+    /// (`ssh -R`). Port 0 lets the server choose. Returns the bound port.
+    pub async fn request_remote_forward(
+        &self,
+        bind_host: &str,
+        bind_port: u16,
+        target_host: &str,
+        target_port: u16,
+        stats: Arc<ForwardStats>,
+    ) -> Result<u16> {
+        self.ensure_authenticated()?;
+        let bound = self
+            .handle
+            .tcpip_forward(bind_host, bind_port.into())
+            .await
+            .map_err(|e| match e {
+                russh::Error::RequestDenied => Error::Protocol(format!(
+                    "the server refused to listen on {bind_host}:{bind_port} (in use, privileged, or AllowTcpForwarding is off)"
+                )),
+                other => proto(other),
+            })?;
+        // Servers reply with the port only when we asked for port 0.
+        let bound = if bind_port == 0 {
+            bound
+        } else {
+            bind_port.into()
+        };
+        self.remote_forwards
+            .lock()
+            .unwrap()
+            .insert(bound, (target_host.to_owned(), target_port, stats));
+        u16::try_from(bound).map_err(|_| Error::Protocol(format!("server bound port {bound}")))
+    }
+
+    /// Stop a forward set up with [`request_remote_forward`](Self::request_remote_forward).
+    pub async fn cancel_remote_forward(&self, bind_host: &str, bound_port: u16) -> Result<()> {
+        self.remote_forwards
+            .lock()
+            .unwrap()
+            .remove(&u32::from(bound_port));
+        self.handle
+            .cancel_tcpip_forward(bind_host, bound_port.into())
+            .await
+            .map_err(proto)
     }
 
     pub fn host(&self) -> &str {
@@ -415,11 +580,17 @@ impl SshConnection {
         SftpFs::new(channel.into_stream()).await
     }
 
+    /// Close the connection, and any jump hosts it runs through.
     pub async fn disconnect(&self) -> Result<()> {
-        self.handle
+        let result = self
+            .handle
             .disconnect(russh::Disconnect::ByApplication, "", "en")
             .await
-            .map_err(proto)
+            .map_err(proto);
+        if let Some(via) = &self.via {
+            let _ = Box::pin(via.disconnect()).await;
+        }
+        result
     }
 }
 

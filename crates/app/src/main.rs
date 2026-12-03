@@ -18,6 +18,7 @@ mod remote;
 mod sidebar;
 mod terminal;
 mod transfer_tab;
+mod tunnels;
 mod window;
 
 use std::sync::OnceLock;

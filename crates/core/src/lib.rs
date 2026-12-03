@@ -6,7 +6,9 @@
 pub mod error;
 pub mod profile;
 pub mod remote_fs;
+pub mod tunnel;
 
 pub use error::{Error, Result};
-pub use profile::{AuthMethod, Protocol, SessionProfile};
+pub use profile::{AuthMethod, MAX_JUMPS, Protocol, SessionProfile};
 pub use remote_fs::{DirEntry, EntryKind, ProgressFn, RemoteFs};
+pub use tunnel::{Tunnel, TunnelKind};

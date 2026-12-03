@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::connection_dialog::{self, DialogResult};
 use crate::sidebar::{Sidebar, SidebarAction};
+use crate::tunnels::TunnelManager;
 use crate::{editor, keyring, remote, terminal};
 
 /// Main window state: saved sessions on the left, tabbed sessions on the right.
@@ -17,8 +18,9 @@ pub struct MainWindow {
     window: adw::ApplicationWindow,
     tab_view: adw::TabView,
     toasts: adw::ToastOverlay,
-    store: RefCell<ProfileStore>,
+    store: Rc<RefCell<ProfileStore>>,
     sidebar: Sidebar,
+    tunnels: Rc<TunnelManager>,
 }
 
 pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
@@ -51,6 +53,12 @@ impl MainWindow {
                 .action_name("win.open-transfer")
                 .build(),
         );
+        let tunnels_button = gtk::Button::builder()
+            .icon_name("network-transmit-receive-symbolic")
+            .tooltip_text("SSH tunnels and port forwarding")
+            .action_name("win.tunnels")
+            .build();
+        header.pack_end(&tunnels_button);
         content.add_top_bar(&header);
         content.add_top_bar(&tab_bar);
         content.set_content(Some(&tab_view));
@@ -73,6 +81,7 @@ impl MainWindow {
                 .build();
             let toasts = adw::ToastOverlay::new();
             toasts.set_child(Some(&split));
+            let store = Rc::new(RefCell::new(store));
             let window = adw::ApplicationWindow::builder()
                 .application(app)
                 .title("CorrosionShell")
@@ -80,12 +89,14 @@ impl MainWindow {
                 .default_height(760)
                 .content(&toasts)
                 .build();
+            let tunnels = TunnelManager::new(store.clone(), &window, &toasts, &tunnels_button);
             MainWindow {
                 window,
                 tab_view: tab_view.clone(),
                 toasts,
-                store: RefCell::new(store),
+                store,
                 sidebar,
+                tunnels,
             }
         });
 
@@ -103,6 +114,15 @@ impl MainWindow {
         });
         this.window.add_action(&action);
         app.set_accels_for_action("win.new-connection", &["<Control>n"]);
+
+        let action = gio::SimpleAction::new("tunnels", None);
+        let w = Rc::downgrade(&this);
+        action.connect_activate(move |_, _| {
+            if let Some(main) = w.upgrade() {
+                main.tunnels.show_dialog();
+            }
+        });
+        this.window.add_action(&action);
 
         // Toggle the file panel of the current SSH tab; disabled elsewhere.
         let toggle = gio::SimpleAction::new("toggle-files", None);
@@ -149,6 +169,14 @@ impl MainWindow {
 
         // Start with a local shell so the window is never empty.
         terminal::open_local(&tab_view);
+
+        // Once the window is up, so login prompts have a parent.
+        let tunnels = Rc::downgrade(&this.tunnels);
+        glib::idle_add_local_once(move || {
+            if let Some(t) = tunnels.upgrade() {
+                t.autostart();
+            }
+        });
         this
     }
 
@@ -177,7 +205,7 @@ impl MainWindow {
             SidebarAction::New => self.edit(None),
             SidebarAction::Open(id) => {
                 if let Some(p) = self.profile(id) {
-                    remote::open_session(&self.tab_view, p, None);
+                    self.open(p, None);
                 }
             }
             SidebarAction::Edit(id) => {
@@ -199,7 +227,8 @@ impl MainWindow {
 
     fn edit(self: &Rc<Self>, existing: Option<SessionProfile>) {
         let w = Rc::downgrade(self);
-        connection_dialog::show(&self.window, existing, move |result| {
+        let saved = self.store.borrow().profiles().to_vec();
+        connection_dialog::show(&self.window, existing, &saved, move |result| {
             if let Some(main) = w.upgrade() {
                 main.dialog_done(result);
             }
@@ -243,15 +272,32 @@ impl MainWindow {
         }
 
         if connect {
-            remote::open_session(&self.tab_view, profile, secret);
+            self.open(profile, secret);
         }
+    }
+
+    /// Open a tab for `profile`, through its jump hosts.
+    fn open(&self, profile: SessionProfile, secret: Option<String>) {
+        let jumps = match profile.protocol {
+            corrosion_core::Protocol::Ssh | corrosion_core::Protocol::Sftp => {
+                match self.store.borrow().jump_chain(&profile) {
+                    Ok(jumps) => jumps,
+                    Err(e) => {
+                        self.toast(&format!("Cannot connect: {e}"));
+                        return;
+                    }
+                }
+            }
+            _ => Vec::new(),
+        };
+        remote::open_session(&self.tab_view, profile, secret, jumps);
     }
 
     fn confirm_delete(self: &Rc<Self>, id: Uuid) {
         let Some(p) = self.profile(id) else { return };
         let dialog = adw::AlertDialog::builder()
             .heading(format!("Delete “{}”?", p.name))
-            .body("The saved session and any password stored for it in the keyring are removed. Open tabs stay connected.")
+            .body(delete_body(&self.store.borrow(), id))
             .build();
         dialog.add_responses(&[("cancel", "_Cancel"), ("delete", "_Delete")]);
         dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
@@ -271,6 +317,26 @@ impl MainWindow {
             },
         );
     }
+}
+
+/// What deleting session `id` takes with it.
+fn delete_body(store: &ProfileStore, id: Uuid) -> String {
+    let mut body = "The saved session and any password stored for it in the keyring are removed. Open tabs stay connected.".to_owned();
+    let jumpers = store
+        .profiles()
+        .iter()
+        .filter(|p| p.jump_host == Some(id))
+        .count();
+    let tunnels = store.tunnels().iter().filter(|t| t.session == id).count();
+    if jumpers > 0 {
+        body += &format!(
+            "\n\n{jumpers} other session(s) use it as their jump host and will stop connecting."
+        );
+    }
+    if tunnels > 0 {
+        body += &format!("\n\n{tunnels} tunnel(s) run over it and will stop working.");
+    }
+    body
 }
 
 fn load_store() -> (ProfileStore, Option<String>) {
