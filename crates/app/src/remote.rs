@@ -13,6 +13,7 @@ use vte::prelude::*;
 
 use crate::file_panel::{self, FilePanel};
 use crate::login::{self, LoginRequest};
+use crate::panes::{Pane, PaneSpec, PaneStatus};
 use crate::prompts::{self, Prompter};
 use crate::terminal;
 use crate::transfer_tab::{Source, TransferLinks};
@@ -25,7 +26,11 @@ pub fn open_session(
     initial_secret: Option<String>,
 ) {
     match profile.protocol {
-        Protocol::Ssh => SshTab::open(tab_view, profile, initial_secret),
+        Protocol::Ssh => crate::panes::open(
+            tab_view,
+            crate::panes::PaneSpec::Ssh(profile),
+            initial_secret,
+        ),
         Protocol::Sftp | Protocol::Ftp | Protocol::Ftps => {
             crate::files_tab::open(tab_view, profile, initial_secret)
         }
@@ -33,20 +38,22 @@ pub fn open_session(
     }
 }
 
-/// Widget name of SSH tab pages, so the window can tell them apart.
+/// Widget name of SSH panes, so the window can tell them apart.
 pub const SSH_PAGE_NAME: &str = "ssh-session";
 
 /// Default width of the file panel.
 const PANEL_WIDTH: i32 = 280;
 
-/// One SSH terminal tab with a remote file panel on the left. Survives
+/// One SSH terminal pane with a remote file panel on the left. Survives
 /// disconnects: the banner offers to reconnect into the same terminal.
-struct SshTab {
+pub struct SshTab {
     profile: SessionProfile,
     initial_secret: RefCell<Option<String>>,
     term: vte::Terminal,
     banner: adw::Banner,
-    page: adw::TabPage,
+    root: gtk::Box,
+    /// Title and state, shown on the tab.
+    status: PaneStatus,
     /// Live shell and the connection that carries it.
     shell: RefCell<Option<ShellChannel>>,
     conn: RefCell<Option<Arc<SshConnection>>>,
@@ -72,7 +79,13 @@ struct SshTab {
 }
 
 impl SshTab {
-    fn open(tab_view: &adw::TabView, profile: SessionProfile, initial_secret: Option<String>) {
+    /// Build the pane; the caller puts it in a tab.
+    pub fn new_pane(
+        tab_view: &adw::TabView,
+        profile: SessionProfile,
+        initial_secret: Option<String>,
+        status: PaneStatus,
+    ) -> Rc<SshTab> {
         let term = terminal::new_terminal();
         let banner = adw::Banner::new("");
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -99,23 +112,19 @@ impl SshTab {
             .build();
         root.append(&paned);
 
-        let page = tab_view.append(&root);
-        page.set_title(&profile.name);
-        page.set_tooltip(&glib::markup_escape_text(&format!(
+        status.set_title(&profile.name);
+        status.set_tooltip(&format!(
             "{}@{}:{}",
             profile.username, profile.host, profile.port
-        )));
-        page.set_icon(Some(&gtk::gio::ThemedIcon::new(
-            "utilities-terminal-symbolic",
-        )));
-        tab_view.set_selected_page(&page);
+        ));
 
         let tab = Rc::new(SshTab {
             profile,
             initial_secret: RefCell::new(initial_secret),
             term: term.clone(),
             banner: banner.clone(),
-            page: page.clone(),
+            root: root.clone(),
+            status,
             shell: RefCell::default(),
             conn: RefCell::default(),
             login_task: RefCell::default(),
@@ -191,7 +200,7 @@ impl SshTab {
         });
 
         // Widgets only hold weak references to the tab, so closing the
-        // page frees everything.
+        // pane frees everything.
         let weak = Rc::downgrade(&tab);
         term.connect_commit(move |_, text, _| {
             let Some(tab) = weak.upgrade() else { return };
@@ -228,25 +237,8 @@ impl SshTab {
             }
         });
 
-        // Keep the tab alive until its page is closed, then tear down.
-        let handler = Rc::new(Cell::new(None));
-        let h = handler.clone();
-        let owned = RefCell::new(Some(tab.clone()));
-        let id = tab_view.connect_close_page(move |tv, closing| {
-            let is_ours = owned.borrow().as_ref().is_some_and(|t| &t.page == closing);
-            if is_ours {
-                if let Some(t) = owned.borrow_mut().take() {
-                    t.shutdown();
-                }
-                if let Some(id) = h.take() {
-                    tv.disconnect(id);
-                }
-            }
-            glib::Propagation::Proceed
-        });
-        handler.set(Some(id));
-
         tab.connect();
+        tab
     }
 
     fn connect(self: &Rc<Self>) {
@@ -256,8 +248,8 @@ impl SshTab {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         self.banner.set_revealed(false);
-        self.page.set_loading(true);
-        self.page.set_needs_attention(false);
+        self.status.set_loading(true);
+        self.status.set_needs_attention(false);
 
         let prompter = Prompter::new(&self.term);
         let (status_tx, status_rx) = async_channel::unbounded::<String>();
@@ -301,7 +293,7 @@ impl SshTab {
                 return;
             }
             tab.login_task.replace(None);
-            tab.page.set_loading(false);
+            tab.status.set_loading(false);
             match result {
                 Ok((conn, shell, events)) => tab.attach(generation, conn, shell, events),
                 Err(e) => tab.login_failed(e),
@@ -490,7 +482,7 @@ impl SshTab {
             &format!("Disconnected from {}", self.profile.host),
             "_Reconnect",
         );
-        self.page.set_needs_attention(true);
+        self.status.set_needs_attention(true);
     }
 
     fn login_failed(&self, e: Error) {
@@ -520,7 +512,7 @@ impl SshTab {
                 self.show_banner("Connection failed", "_Retry");
             }
         }
-        self.page.set_needs_attention(true);
+        self.status.set_needs_attention(true);
     }
 
     fn show_banner(&self, title: &str, button: &str) {
@@ -536,5 +528,20 @@ impl SshTab {
             task.abort();
         }
         self.drop_connection();
+    }
+}
+
+impl Pane for SshTab {
+    fn widget(&self) -> gtk::Widget {
+        self.root.clone().upcast()
+    }
+    fn terminal(&self) -> vte::Terminal {
+        self.term.clone()
+    }
+    fn split_spec(&self) -> PaneSpec {
+        PaneSpec::Ssh(self.profile.clone())
+    }
+    fn shutdown(&self) {
+        SshTab::shutdown(self);
     }
 }

@@ -212,7 +212,8 @@ is allowed for xrdp and older servers.
    Ctrl+Alt+Del, reconnect. Still to do: clipboard, live resize (Display
    Control channel), Kerberos, audio, drive redirection.
 4. **Polish.** Import from `~/.ssh/config`, session folders and search, port
-   forwarding, jump hosts (ProxyJump), split terminals, Flatpak release.
+   forwarding, jump hosts (ProxyJump), Flatpak release. Done: split
+   terminals and multi-exec (`app/src/panes.rs`).
 
 ## 9. Known risks
 
