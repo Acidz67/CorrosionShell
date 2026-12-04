@@ -8,6 +8,7 @@
 # Needs: the GTK -dev packages, curl, file, patchelf, dpkg-dev (on Debian/Ubuntu), and either FUSE or
 # APPIMAGE_EXTRACT_AND_RUN=1 to run the downloaded tools.
 set -euo pipefail
+trap 'echo "ERROR: AppImage build failed at line $LINENO (exit $?). The real error is in the lines just above." >&2' ERR
 
 VERSION="${1:?usage: build-appimage.sh <version> [binary] [outdir]}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -35,6 +36,14 @@ fetch "https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/$GTK
 # The AppImage runtime (static, so no libfuse2 needed on the user's machine).
 # Only published as a rolling "continuous" build.
 fetch "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$ARCH" runtime
+# Make the GTK plugin tolerate distros that don't ship every directory it
+# copies (Arch's gtk4 has no /usr/lib/gtk-4.0 modules dir; newer gdk-pixbuf
+# uses glycin instead of a loaders dir): skip missing sources instead of failing.
+sed -i \
+    -e 's|^    for elem in "\${src\[@\]}"; do$|&\n        if [ ! -e "$elem" ]; then echo "Skipping missing $elem"; mkdir -p "${dst::-1}${elem/$LD_GTK_LIBRARY_PATH//usr/lib}"; continue; fi|' \
+    -e 's#^sed -i "s|\$gdk_pixbuf_moduledir/||g" .*#& || true#' \
+    "$TOOLS/linuxdeploy-plugin-gtk.sh"
+grep -q "Skipping missing" "$TOOLS/linuxdeploy-plugin-gtk.sh"
 export PATH="$TOOLS:$PATH"
 
 # Data files GTK can't find on its own once relocated: GtkSourceView syntax
@@ -59,6 +68,11 @@ install -Dm644 "$PKG/icons/$APP_ID-symbolic.svg" "$APPDIR/usr/share/icons/hicolo
 install -Dm644 "$PKG/$APP_ID.metainfo.xml" "$APPDIR/usr/share/metainfo/$APP_ID.appdata.xml"
 
 export DEPLOY_GTK_VERSION=4
+# linuxdeploy's bundled strip is too old for libraries linked with packed
+# relocations (.relr.dyn, used by Arch, CachyOS and other recent distros) and
+# fails on every one. Distro libraries are already stripped, and so is our
+# binary (profile.release strip = true), so skip it.
+export NO_STRIP=1
 linuxdeploy \
     --appdir "$APPDIR" \
     --executable "$BINARY" \
@@ -75,8 +89,10 @@ sed -i -e '/^export GDK_BACKEND=/d' -e '/^export GTK_THEME=/d' \
 # linuxdeploy gives every bundled library an rpath of $ORIGIN, which is wrong
 # for plugins that live three directories below usr/lib: without this the SVG
 # pixbuf loader can't find librsvg and every symbolic icon fails to load.
-find "$APPDIR/usr/lib/gdk-pixbuf-2.0" "$APPDIR/usr/lib/gtk-4.0" -name '*.so' -type f \
-    -exec patchelf --set-rpath '$ORIGIN:$ORIGIN/../../..' {} \;
+for d in "$APPDIR/usr/lib/gdk-pixbuf-2.0" "$APPDIR/usr/lib/gtk-4.0"; do
+    [ -d "$d" ] || continue
+    find "$d" -name '*.so' -type f -exec patchelf --set-rpath '$ORIGIN:$ORIGIN/../../..' {} \;
+done
 
 # linuxdeploy skips these as "present on every system", but minimal installs
 # (e.g. Debian 13 without e2fsprogs or GnuPG) lack them. Both have stable
@@ -89,4 +105,8 @@ done
 
 OUT="$OUTDIR/CorrosionShell-$VERSION-$ARCH.AppImage"
 ARCH="$ARCH" appimagetool --no-appstream --runtime-file "$TOOLS/runtime" "$APPDIR" "$OUT"
+if [ ! -s "$OUT" ]; then
+    echo "ERROR: appimagetool finished but $OUT was not created. See the output above." >&2
+    exit 1
+fi
 echo "Built $OUT"
