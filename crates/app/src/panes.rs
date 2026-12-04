@@ -36,7 +36,7 @@ pub trait Pane {
 pub enum PaneSpec {
     Local,
     /// A saved SSH session and its jump hosts, outermost first.
-    Ssh(SessionProfile, Vec<SessionProfile>),
+    Ssh(Box<SessionProfile>, Vec<SessionProfile>),
 }
 
 /// Lets a pane report its title and state; the tab shows the focused
@@ -342,7 +342,7 @@ impl SplitTab {
         let pane: Rc<dyn Pane> = match spec {
             PaneSpec::Local => crate::terminal::LocalPane::new(status),
             PaneSpec::Ssh(profile, jumps) => {
-                crate::remote::SshTab::new_pane(&tab_view, profile, initial_secret, jumps, status)
+                crate::remote::SshTab::new_pane(&tab_view, *profile, initial_secret, jumps, status)
             }
         };
         let content = pane.widget();

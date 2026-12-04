@@ -30,7 +30,7 @@ pub fn open_session(
     match profile.protocol {
         Protocol::Ssh => crate::panes::open(
             tab_view,
-            crate::panes::PaneSpec::Ssh(profile, jumps),
+            crate::panes::PaneSpec::Ssh(Box::new(profile), jumps),
             initial_secret,
         ),
         Protocol::Sftp | Protocol::Ftp | Protocol::Ftps => {
@@ -580,7 +580,7 @@ impl Pane for SshTab {
         self.term.clone()
     }
     fn split_spec(&self) -> PaneSpec {
-        PaneSpec::Ssh(self.profile.clone(), self.jumps.clone())
+        PaneSpec::Ssh(Box::new(self.profile.clone()), self.jumps.clone())
     }
     fn shutdown(&self) {
         SshTab::shutdown(self);
