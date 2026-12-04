@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::connection_dialog::{self, DialogResult};
 use crate::sidebar::{Sidebar, SidebarAction};
 use crate::tunnels::TunnelManager;
-use crate::{editor, keyring, remote, terminal};
+use crate::{editor, keyring, panes, remote, terminal};
 
 /// Main window state: saved sessions on the left, tabbed sessions on the right.
 pub struct MainWindow {
@@ -46,6 +46,8 @@ impl MainWindow {
                 .action_name("win.toggle-files")
                 .build(),
         );
+        let panes_button = panes_menu();
+        header.pack_start(&panes_button);
         header.pack_start(
             &gtk::Button::builder()
                 .icon_name("view-dual-symbolic")
@@ -129,12 +131,12 @@ impl MainWindow {
         let tv = tab_view.clone();
         toggle.connect_activate(move |_, _| {
             if let Some(page) = tv.selected_page() {
-                let _ = page.child().activate_action("tab.toggle-files", None);
+                let _ = panes::active_widget(&page).activate_action("tab.toggle-files", None);
             }
         });
         let is_ssh = |tv: &adw::TabView| {
             tv.selected_page()
-                .is_some_and(|p| p.child().widget_name() == remote::SSH_PAGE_NAME)
+                .is_some_and(|p| panes::active_widget(&p).widget_name() == remote::SSH_PAGE_NAME)
         };
         toggle.set_enabled(is_ssh(&tab_view));
         let t = toggle.clone();
@@ -147,12 +149,12 @@ impl MainWindow {
         let tv = tab_view.clone();
         transfer.connect_activate(move |_, _| {
             if let Some(page) = tv.selected_page() {
-                let _ = page.child().activate_action("tab.open-transfer", None);
+                let _ = panes::active_widget(&page).activate_action("tab.open-transfer", None);
             }
         });
         let has_files = |tv: &adw::TabView| {
             tv.selected_page().is_some_and(|p| {
-                let name = p.child().widget_name();
+                let name = panes::active_widget(&p).widget_name();
                 name == remote::SSH_PAGE_NAME || name == crate::files_tab::FILES_PAGE_NAME
             })
         };
@@ -160,6 +162,18 @@ impl MainWindow {
         let t = transfer.clone();
         tab_view.connect_selected_page_notify(move |tv| t.set_enabled(has_files(tv)));
         this.window.add_action(&transfer);
+        // Which pane has focus can change what the tab's buttons act on.
+        let (a, b) = (toggle.clone(), transfer.clone());
+        this.window.connect_focus_widget_notify(glib::clone!(
+            #[weak]
+            tab_view,
+            move |_| {
+                a.set_enabled(is_ssh(&tab_view));
+                b.set_enabled(has_files(&tab_view));
+            }
+        ));
+
+        add_pane_actions(&this.window, &tab_view, app, &panes_button);
 
         // Network tools, aimed at the selected session's server if any.
         let tools = gio::SimpleAction::new("open-nettools", None);
@@ -443,5 +457,105 @@ fn new_tab_menu(tab_view: &adw::TabView) -> gtk::MenuButton {
         .icon_name("tab-new-symbolic")
         .tooltip_text("New tab")
         .popover(&popover)
+        .build()
+}
+
+/// Split, close-pane and multi-exec actions, for the header menu and
+/// keyboard shortcuts. The split actions act on the selected tab.
+fn add_pane_actions(
+    window: &adw::ApplicationWindow,
+    tab_view: &adw::TabView,
+    app: &adw::Application,
+    button: &gtk::MenuButton,
+) {
+    let is_split = |tv: &adw::TabView| tv.selected_page().and_then(|p| panes::for_page(&p));
+    // By name: the tab registers itself only after its page exists.
+    let shows_split = |tv: &adw::TabView| {
+        tv.selected_page()
+            .is_some_and(|p| p.child().widget_name() == panes::SPLIT_PAGE_NAME)
+    };
+    let mut split_actions = Vec::new();
+    for (name, accel, f) in [
+        (
+            "split-right",
+            "<Control><Shift>d",
+            (|t| t.split(gtk::Orientation::Horizontal)) as fn(&Rc<panes::SplitTab>),
+        ),
+        ("split-down", "<Control><Shift>o", |t| {
+            t.split(gtk::Orientation::Vertical)
+        }),
+        ("close-pane", "<Control><Shift>w", |t| t.close_focused()),
+    ] {
+        let action = gio::SimpleAction::new(name, None);
+        let tv = tab_view.clone();
+        action.connect_activate(move |_, _| {
+            if let Some(t) = is_split(&tv) {
+                f(&t);
+            }
+        });
+        action.set_enabled(shows_split(tab_view));
+        window.add_action(&action);
+        app.set_accels_for_action(&format!("win.{name}"), &[accel]);
+        split_actions.push(action);
+    }
+    tab_view.connect_selected_page_notify(move |tv| {
+        let on = shows_split(tv);
+        for a in &split_actions {
+            a.set_enabled(on);
+        }
+    });
+
+    // Multi-exec: on/off, and whether it reaches every tab or only the
+    // panes of the tab being typed in.
+    let multi = gio::SimpleAction::new_stateful("multi-exec", None, &false.to_variant());
+    let all = gio::SimpleAction::new_stateful("multi-exec-all", None, &false.to_variant());
+    let apply = {
+        let (multi, all, button) = (multi.clone(), all.clone(), button.clone());
+        move || {
+            let on = multi.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
+            let every = all.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
+            // Hard to miss while keys go to more than one terminal.
+            if on {
+                button.add_css_class("destructive-action");
+            } else {
+                button.remove_css_class("destructive-action");
+            }
+            panes::set_scope(match (on, every) {
+                (false, _) => panes::Scope::Off,
+                (true, false) => panes::Scope::Tab,
+                (true, true) => panes::Scope::All,
+            });
+        }
+    };
+    let f = apply.clone();
+    multi.connect_state_notify(move |_| f());
+    all.connect_state_notify(move |_| apply());
+    window.add_action(&multi);
+    window.add_action(&all);
+    app.set_accels_for_action("win.multi-exec", &["<Control><Shift>i"]);
+}
+
+fn panes_menu() -> gtk::MenuButton {
+    let menu = gio::Menu::new();
+    let split = gio::Menu::new();
+    split.append(Some("Split _right"), Some("win.split-right"));
+    split.append(Some("Split _down"), Some("win.split-down"));
+    split.append(Some("_Close pane"), Some("win.close-pane"));
+    menu.append_section(None, &split);
+    let multi = gio::Menu::new();
+    multi.append(
+        Some("_Multi-exec: type into all panes"),
+        Some("win.multi-exec"),
+    );
+    multi.append(
+        Some("Multi-exec reaches _every tab"),
+        Some("win.multi-exec-all"),
+    );
+    menu.append_section(None, &multi);
+
+    gtk::MenuButton::builder()
+        .icon_name("view-grid-symbolic")
+        .tooltip_text("Split panes and multi-exec (Alt+arrow keys move between panes)")
+        .menu_model(&menu)
         .build()
 }

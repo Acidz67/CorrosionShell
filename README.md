@@ -133,6 +133,26 @@ as windows on your desktop, like `ssh -Y`.
 * The server needs `X11Forwarding yes` in `sshd_config` and `xauth`
   installed. If it refuses, the terminal says so and the shell opens anyway.
 
+## Split panes and multi-exec
+
+![Two SSH panes in one tab with multi-exec on](docs/img/split-panes.png)
+
+Terminal tabs (SSH and local) can hold several terminals side by side, like
+MobaXterm's split view and multi-execution mode. Use the grid button in the
+header bar, the buttons on each pane's title bar, or the keyboard:
+
+* **Ctrl+Shift+D** split right, **Ctrl+Shift+O** split down. The new pane
+  opens the same session again (a new login to the same server, or another
+  local shell). Split SSH panes start without the file panel; Ctrl+Shift+E
+  shows it.
+* **Alt+arrow keys** move between panes, **Ctrl+Shift+W** closes the
+  focused pane (the last one closes the tab). Drag a divider to resize.
+* **Ctrl+Shift+I** turns multi-exec on: what you type or paste in one pane
+  is typed into every other pane of the tab too. Tick *Multi-exec reaches
+  every tab* in the grid menu to reach all terminal tabs instead. Panes
+  that receive input have a red title bar; click the keyboard button on a
+  pane's title bar to leave it out.
+
 ## Planned features
 
 * SSH terminal with key auth (ed25519, ECDSA, RSA, encrypted keys, ssh-agent)

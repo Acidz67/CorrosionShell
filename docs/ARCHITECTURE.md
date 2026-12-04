@@ -234,9 +234,9 @@ is allowed for xrdp and older servers.
    by `corrosionshell::tunnels`, one connection per running tunnel), and X11
    forwarding (`SessionProfile::x11_forwarding`; `corrosion-ssh::x11` hands
    the server a fake MIT cookie and swaps in the local display's real one
-   on each `x11` channel, `ssh -Y` style). Still to
-   do: import from `~/.ssh/config`, session search, split terminals, Flatpak
-   release.
+   on each `x11` channel, `ssh -Y` style). Split terminals and multi-exec
+   (`app/src/panes.rs`). Still to do: import from `~/.ssh/config`, session
+   search, Flatpak release.
 
 ## 9. Known risks
 
