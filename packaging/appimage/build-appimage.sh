@@ -98,7 +98,9 @@ done
 # (e.g. Debian 13 without e2fsprogs or GnuPG) lack them. Both have stable
 # ABIs, and the bundled libgcrypt and krb5 need them, so ship them too.
 for lib in libgpg-error.so.0 libcom_err.so.2; do
-    src="$(ldconfig -p | awk -v l="$lib" '$1 == l { print $NF; exit }')"
+    # Read all of ldconfig's output (an early awk exit makes ldconfig die of
+    # SIGPIPE under pipefail), and take the 64-bit copy, not a multilib lib32 one.
+    src="$(ldconfig -p | awk -v l="$lib" '$1 == l && /x86-64|AArch64/ && !found { print $NF; found = 1 }')"
     [ -n "$src" ] || { echo "missing $lib on build host"; exit 1; }
     cp -L "$src" "$APPDIR/usr/lib/$lib"
 done
