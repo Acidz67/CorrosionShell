@@ -16,6 +16,7 @@ corrosion-store.workspace = true
 corrosion-ssh.workspace = true
 corrosion-ftp.workspace = true
 corrosion-rdp.workspace = true
+corrosion-nettools.workspace = true
 adw.workspace = true
 async-trait.workspace = true
 anyhow.workspace = true

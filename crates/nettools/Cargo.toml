@@ -1,0 +1,17 @@
+[package]
+name = "corrosion-nettools"
+description = "Network quick tools for CorrosionShell: ping, TCP port scan, DNS lookup and local network info."
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+futures.workspace = true
+libc.workspace = true
+nix.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

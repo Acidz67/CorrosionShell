@@ -16,6 +16,7 @@ corrosion-store = { path = "crates/store" }
 corrosion-ssh = { path = "crates/ssh" }
 corrosion-ftp = { path = "crates/ftp" }
 corrosion-rdp = { path = "crates/rdp" }
+corrosion-nettools = { path = "crates/nettools" }
 
 # Async + plumbing
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
@@ -30,6 +31,11 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 uuid = { version = "1", features = ["v4", "serde"] }
 directories = "6"
+
+# Network quick tools
+libc = "0.2"
+nix = { version = "0.31", default-features = false, features = ["net", "hostname"] }
+socket2 = "0.6"
 
 # Protocols
 russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }

@@ -72,6 +72,24 @@ into one row per file.
   once the session reconnects. Cancelling a file deletes the part copied so
   far.
 
+## Network tools
+
+![Network tools tab: a port scan of a local server](docs/img/network-tools.png)
+
+Open it from the new tab menu (**Network tools**) or with Ctrl+Shift+K.
+When a session tab is selected, its server is filled in already.
+
+* **Ping**: ICMP echo with round-trip times, loss and min/avg/max. Set a
+  count (0 runs until you press Stop) and an interval. Where the system does
+  not allow unprivileged ICMP, it times TCP connections instead (to the
+  session's port, or 443); type `host:port` to always ping a TCP port.
+* **Port scan**: checks a list of TCP ports (common ports, 1–1024, all, or
+  your own such as `22, 80, 8000-8100`) and lists the open ones with their
+  usual service. Closed and filtered ports are counted.
+* **DNS lookup**: a name's IPv4 and IPv6 addresses and their reverse names.
+* **Network info**: host name, default gateways, DNS servers and every
+  interface with its addresses, MAC, MTU and link speed.
+
 ## Planned features
 
 * SSH terminal with key auth (ed25519, ECDSA, RSA, encrypted keys, ssh-agent)
@@ -143,4 +161,5 @@ secrets in it), so you can also edit or back it up by hand.
 | `crates/ssh` | SSH shell + SFTP (russh) |
 | `crates/ftp` | FTP / FTPS (suppaftp) |
 | `crates/rdp` | RDP (IronRDP) |
+| `crates/nettools` | Ping, port scan, DNS lookup, network info |
 | `crates/app` | The GTK4 application |

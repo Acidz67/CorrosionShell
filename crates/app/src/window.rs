@@ -141,6 +141,16 @@ impl MainWindow {
         tab_view.connect_selected_page_notify(move |tv| t.set_enabled(has_files(tv)));
         this.window.add_action(&transfer);
 
+        // Network tools, aimed at the selected session's server if any.
+        let tools = gio::SimpleAction::new("open-nettools", None);
+        let tv = tab_view.clone();
+        tools.connect_activate(move |_, _| {
+            let target = tv.selected_page().and_then(|p| session_target(&p));
+            crate::nettools_tab::open(&tv, target);
+        });
+        this.window.add_action(&tools);
+        app.set_accels_for_action("win.open-nettools", &["<Control><Shift>k"]);
+
         // The window holds the state for its lifetime.
         let keep = RefCell::new(Some(this.clone()));
         this.window.connect_destroy(move |_| {
@@ -302,6 +312,25 @@ fn load_store() -> (ProfileStore, Option<String>) {
     }
 }
 
+/// Host and port of a session tab, read from its tooltip
+/// (`[protocol] user@host:port`).
+fn session_target(page: &adw::TabPage) -> Option<(String, u16)> {
+    let name = page.child().widget_name();
+    if name == crate::nettools_tab::NETTOOLS_PAGE_NAME {
+        return None;
+    }
+    // Tooltips are markup-escaped.
+    let text = page
+        .tooltip()?
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let last = text.split_whitespace().last()?;
+    let (_, host_port) = last.rsplit_once('@')?;
+    let (host, port) = host_port.rsplit_once(':')?;
+    Some((host.to_string(), port.parse().ok()?))
+}
+
 fn new_tab_menu(tab_view: &adw::TabView) -> gtk::MenuButton {
     let popover = gtk::Popover::new();
     let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -327,7 +356,15 @@ fn new_tab_menu(tab_view: &adw::TabView) -> gtk::MenuButton {
         pop.popdown();
     });
 
-    for b in [&new_conn, &local, &scratch] {
+    let tools = gtk::Button::with_mnemonic("Net_work tools");
+    tools.set_action_name(Some("win.open-nettools"));
+    tools.set_tooltip_text(Some(
+        "Ping, port scan, DNS lookup and network info (Ctrl+Shift+K)",
+    ));
+    let pop = popover.clone();
+    tools.connect_clicked(move |_| pop.popdown());
+
+    for b in [&new_conn, &local, &scratch, &tools] {
         b.add_css_class("flat");
         if let Some(label) = b.child().and_downcast::<gtk::Label>() {
             label.set_xalign(0.0);
