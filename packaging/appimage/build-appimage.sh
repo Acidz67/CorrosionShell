@@ -73,6 +73,11 @@ export DEPLOY_GTK_VERSION=4
 # fails on every one. Distro libraries are already stripped, and so is our
 # binary (profile.release strip = true), so skip it.
 export NO_STRIP=1
+# Same story for patchelf: linuxdeploy bundles 0.15, which can corrupt
+# libraries with packed relocations when it sets their rpath, and the AppImage
+# then crashes inside ld.so at startup. Use the host's (0.18+) instead.
+PATCHELF="$(command -v patchelf)" || { echo "ERROR: patchelf is not installed" >&2; exit 1; }
+export PATCHELF
 linuxdeploy \
     --appdir "$APPDIR" \
     --executable "$BINARY" \
