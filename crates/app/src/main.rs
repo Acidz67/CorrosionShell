@@ -20,6 +20,7 @@ mod sidebar;
 mod terminal;
 mod transfer_queue;
 mod transfer_tab;
+mod tunnels;
 mod window;
 
 use std::sync::OnceLock;

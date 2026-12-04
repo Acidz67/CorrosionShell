@@ -86,6 +86,10 @@ struct Form {
     name: adw::EntryRow,
     group: adw::EntryRow,
     initial_dir: adw::EntryRow,
+    /// "None", then the saved SSH sessions in `jump_ids` order.
+    jump: adw::ComboRow,
+    jump_ids: Vec<uuid::Uuid>,
+    x11: adw::SwitchRow,
     save: gtk::Button,
     connect: gtk::Button,
     editing: bool,
@@ -136,6 +140,10 @@ impl Form {
         }));
         self.initial_dir
             .set_visible(self.protocol().has_file_browser());
+        self.jump.set_visible(
+            matches!(self.protocol(), Protocol::Ssh | Protocol::Sftp) && !self.jump_ids.is_empty(),
+        );
+        self.x11.set_visible(self.protocol() == Protocol::Ssh);
         self.validate();
     }
 
@@ -175,6 +183,13 @@ impl Form {
         p.group = (!group.is_empty()).then_some(group);
         let dir = self.initial_dir.text().trim().to_owned();
         p.initial_dir = (!dir.is_empty() && p.protocol.has_file_browser()).then_some(dir);
+        p.jump_host = match p.protocol {
+            Protocol::Ssh | Protocol::Sftp => (self.jump.selected() as usize)
+                .checked_sub(1)
+                .and_then(|i| self.jump_ids.get(i).copied()),
+            _ => None,
+        };
+        p.x11_forwarding = p.protocol == Protocol::Ssh && self.x11.is_active();
         p
     }
 }
@@ -192,10 +207,12 @@ fn default_key_path() -> String {
 }
 
 /// Show the dialog over `parent`. `existing` is `Some` when editing (or
-/// duplicating, with a fresh id). `on_done` runs on Save / Connect.
+/// duplicating, with a fresh id). `saved` is every saved session, offered
+/// as jump hosts. `on_done` runs on Save / Connect.
 pub fn show(
     parent: &impl IsA<gtk::Widget>,
     existing: Option<SessionProfile>,
+    saved: &[SessionProfile],
     on_done: impl Fn(DialogResult) + 'static,
 ) {
     let editing = existing.is_some();
@@ -262,10 +279,45 @@ pub fn show(
     let initial_dir = adw::EntryRow::builder()
         .title("Start directory for file browser (optional)")
         .build();
+    // Jump host: SSH sessions that do not (indirectly) go through this one.
+    let jump_choices: Vec<&SessionProfile> = saved
+        .iter()
+        .filter(|p| matches!(p.protocol, Protocol::Ssh | Protocol::Sftp) && p.id != base.id)
+        .filter(|p| {
+            p.jump_chain(|id| saved.iter().find(|s| s.id == id))
+                .is_ok_and(|chain| chain.iter().all(|j| j.id != base.id))
+        })
+        .collect();
+    let mut jump_labels = vec!["None (connect directly)".to_owned()];
+    jump_labels.extend(
+        jump_choices
+            .iter()
+            .map(|p| format!("{} ({}@{})", p.name, p.username, p.host)),
+    );
+    let jump_labels: Vec<&str> = jump_labels.iter().map(String::as_str).collect();
+    let jump = adw::ComboRow::builder()
+        .title("Jump host")
+        .subtitle("Connect through another saved SSH session")
+        .model(&gtk::StringList::new(&jump_labels))
+        .build();
+    server.add(&jump);
+    let jump_ids: Vec<uuid::Uuid> = jump_choices.iter().map(|p| p.id).collect();
+    let jump_index = base
+        .jump_host
+        .and_then(|id| jump_ids.iter().position(|j| *j == id))
+        .map_or(0, |i| i + 1);
+    jump.set_selected(jump_index as u32);
+
     let session = adw::PreferencesGroup::builder().title("Session").build();
     session.add(&name);
     session.add(&group);
     session.add(&initial_dir);
+    let x11 = adw::SwitchRow::builder()
+        .title("X11 forwarding")
+        .subtitle("Show graphical programs started on the server in windows on this desktop")
+        .active(base.x11_forwarding)
+        .build();
+    session.add(&x11);
 
     let page = adw::PreferencesPage::new();
     page.add(&server);
@@ -306,6 +358,9 @@ pub fn show(
         name,
         group,
         initial_dir,
+        jump,
+        jump_ids,
+        x11,
         save,
         connect,
         editing,

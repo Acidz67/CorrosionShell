@@ -30,6 +30,8 @@ enum Live {
 
 struct FilesTab {
     profile: SessionProfile,
+    /// Jump hosts for SFTP, outermost first.
+    jumps: Vec<SessionProfile>,
     initial_secret: RefCell<Option<String>>,
     panel: Rc<FilePanel>,
     banner: adw::Banner,
@@ -43,7 +45,12 @@ struct FilesTab {
     transfers: TransferLinks,
 }
 
-pub fn open(tab_view: &adw::TabView, profile: SessionProfile, initial_secret: Option<String>) {
+pub fn open(
+    tab_view: &adw::TabView,
+    profile: SessionProfile,
+    initial_secret: Option<String>,
+    jumps: Vec<SessionProfile>,
+) {
     let banner = adw::Banner::new("");
     let panel = FilePanel::standalone(tab_view);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -58,17 +65,16 @@ pub fn open(tab_view: &adw::TabView, profile: SessionProfile, initial_secret: Op
     let page = tab_view.append(&root);
     page.set_title(&profile.name);
     page.set_tooltip(&glib::markup_escape_text(&format!(
-        "{} {}@{}:{}",
+        "{} {}",
         crate::sidebar::protocol_name(profile.protocol),
-        profile.username,
-        profile.host,
-        profile.port
+        crate::remote::tooltip(&profile, &jumps)
     )));
     page.set_icon(Some(&gtk::gio::ThemedIcon::new("folder-remote-symbolic")));
     tab_view.set_selected_page(&page);
 
     let tab = Rc::new(FilesTab {
         profile,
+        jumps,
         initial_secret: RefCell::new(initial_secret),
         panel: panel.clone(),
         banner: banner.clone(),
@@ -157,6 +163,7 @@ impl FilesTab {
         let (done_tx, done_rx) = async_channel::bounded(1);
         let profile = self.profile.clone();
         let secret = self.initial_secret.take();
+        let jumps = self.jumps.clone();
 
         let task = crate::runtime().spawn(async move {
             let result = match profile.protocol {
@@ -164,6 +171,7 @@ impl FilesTab {
                     let req = LoginRequest {
                         profile,
                         initial_secret: secret,
+                        jumps,
                     };
                     async {
                         let conn = login::login(req, prompter, status_tx).await?;

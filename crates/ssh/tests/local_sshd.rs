@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use corrosion_core::{Error, RemoteFs};
 use corrosion_ssh::{
-    ConnectOptions, HostKeyInfo, HostKeyVerifier, KeyLoadError, ShellEvent, SshConnection,
-    load_private_key,
+    ConnectOptions, ForwardStats, HostKeyInfo, HostKeyVerifier, KeyLoadError, ShellEvent,
+    SshConnection, X11Display, load_private_key, run_local_forward, run_socks_proxy,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SSHD: &str = "/usr/sbin/sshd";
 const PASSPHRASE: &str = "correct horse";
@@ -70,7 +71,12 @@ fn start_server() -> Option<Server> {
         eprintln!("skipping: {SSHD} or ssh-keygen not installed");
         return None;
     }
-    let dir = std::env::temp_dir().join(format!("cs-sshd-{}", std::process::id()));
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "cs-sshd-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -99,6 +105,7 @@ fn start_server() -> Option<Server> {
          PermitRootLogin prohibit-password\n\
          Subsystem sftp internal-sftp\n\
          AcceptEnv LANG LC_*\n\
+         X11Forwarding yes\n\
          LogLevel ERROR\n",
         dir = dir.display()
     );
@@ -320,5 +327,250 @@ async fn login_shell_and_sftp_against_local_sshd() {
         other => panic!("expected HostKeyChanged, got {other:?}"),
     }
     assert_eq!(trusting.asked.load(Ordering::SeqCst), 0);
+    drop(server);
+}
+
+/// A local TCP server that answers each connection with `reply` + what it read.
+async fn echo_server(reply: &'static str) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                let mut out = reply.as_bytes().to_vec();
+                out.extend_from_slice(&buf[..n]);
+                let _ = tcp.write_all(&out).await;
+            });
+        }
+    });
+    port
+}
+
+async fn ask(mut tcp: tokio::net::TcpStream, msg: &[u8]) -> String {
+    tcp.write_all(msg).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), tcp.read_to_end(&mut buf))
+        .await
+        .expect("no answer through the tunnel")
+        .unwrap();
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jump_host_and_port_forwards() {
+    let Some(server) = start_server() else { return };
+    let user = current_user();
+    let mut opts = ConnectOptions::new("127.0.0.1", server.port);
+    opts.known_hosts = Some(server.dir.join("known_hosts"));
+    let key = load_private_key(&server.dir.join("id_plain"), None).unwrap();
+
+    // The jump host is the same server: connect through it to itself.
+    let mut jump = SshConnection::connect(&opts, Verifier::new(true))
+        .await
+        .unwrap();
+    assert!(jump.auth_key(&user, &key).await.unwrap().success());
+    let jump = Arc::new(jump);
+    let mut conn = SshConnection::connect_via(&opts, Verifier::new(true), jump.clone())
+        .await
+        .unwrap();
+    assert!(conn.auth_key(&user, &key).await.unwrap().success());
+    let out = conn.exec("echo via-$((6*7))").await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "via-42");
+    let conn = Arc::new(conn);
+    let target = echo_server("echo:").await;
+
+    // Local forward.
+    let stats = Arc::new(ForwardStats::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_port = listener.local_addr().unwrap().port();
+    let fwd = tokio::spawn(run_local_forward(
+        conn.clone(),
+        listener,
+        "127.0.0.1".into(),
+        target,
+        stats.clone(),
+    ));
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+        .await
+        .unwrap();
+    assert_eq!(ask(tcp, b"hi").await, "echo:hi");
+    assert_eq!(stats.total(), 1);
+    fwd.abort();
+
+    // SOCKS5 with a host name.
+    let stats = Arc::new(ForwardStats::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = listener.local_addr().unwrap().port();
+    let socks = tokio::spawn(run_socks_proxy(conn.clone(), listener, stats.clone()));
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+        .await
+        .unwrap();
+    tcp.write_all(&[5, 1, 0]).await.unwrap();
+    let mut hello = [0u8; 2];
+    tcp.read_exact(&mut hello).await.unwrap();
+    assert_eq!(hello, [5, 0]);
+    let mut req = vec![5, 1, 0, 3, 9];
+    req.extend_from_slice(b"localhost");
+    req.extend_from_slice(&target.to_be_bytes());
+    tcp.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 10];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0, "SOCKS reply {reply:?}");
+    assert_eq!(ask(tcp, b"socks").await, "echo:socks");
+    socks.abort();
+
+    // Remote forward: the server listens, we connect to the target.
+    let stats = Arc::new(ForwardStats::default());
+    let bound = conn
+        .request_remote_forward("127.0.0.1", 0, "127.0.0.1", target, stats.clone())
+        .await
+        .unwrap();
+    assert_ne!(bound, 0);
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", bound))
+        .await
+        .unwrap();
+    assert_eq!(ask(tcp, b"rev").await, "echo:rev");
+    assert_eq!(stats.total(), 1);
+    conn.cancel_remote_forward("127.0.0.1", bound)
+        .await
+        .unwrap();
+
+    // Closing the connection closes the jump host too.
+    conn.disconnect().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !jump.is_closed() {
+        assert!(Instant::now() < deadline, "jump host still open");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(conn.is_closed());
+    drop(server);
+}
+
+/// Collect a shell's output until it closes.
+async fn shell_output(mut events: tokio::sync::mpsc::UnboundedReceiver<ShellEvent>) -> String {
+    let mut output = Vec::new();
+    let collect = async {
+        while let Some(ev) = events.recv().await {
+            match ev {
+                ShellEvent::Data(d) => output.extend_from_slice(&d),
+                ShellEvent::Exit(_) => {}
+                ShellEvent::Closed => break,
+            }
+        }
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(20), collect)
+        .await
+        .is_ok();
+    let text = String::from_utf8_lossy(&output).into_owned();
+    assert!(finished, "shell did not exit; output so far: {text}");
+    text
+}
+
+/// A throwaway Xvfb that insists on a cookie.
+struct Xvfb {
+    child: Child,
+}
+
+impl Drop for Xvfb {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn x11_forwarding_reaches_local_display() {
+    if !Path::new("/usr/bin/Xvfb").exists() || !have("xauth") || !have("xdpyinfo") {
+        eprintln!("skipping: Xvfb, xauth or xdpyinfo not installed");
+        return;
+    }
+    if !running_as_root() {
+        eprintln!("skipping: the X11 check needs a PTY shell, so sshd must run as root");
+        return;
+    }
+    let Some(server) = start_server() else { return };
+
+    // A local X server on a free display number, with its own cookie file.
+    let number = (70..200)
+        .find(|n| !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists())
+        .unwrap();
+    let authfile = server.dir.join("Xauthority");
+    let ok = Command::new("xauth")
+        .arg("-f")
+        .arg(&authfile)
+        .args([
+            "add",
+            &format!(":{number}"),
+            ".",
+            "0123456789abcdef0123456789abcdef",
+        ])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "xauth add failed");
+    let _xvfb = Xvfb {
+        child: Command::new("/usr/bin/Xvfb")
+            .arg(format!(":{number}"))
+            .args(["-nolisten", "tcp", "-auth"])
+            .arg(&authfile)
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn Xvfb"),
+    };
+    let socket = format!("/tmp/.X11-unix/X{number}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !Path::new(&socket).exists() {
+        assert!(Instant::now() < deadline, "Xvfb did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut opts = ConnectOptions::new("127.0.0.1", server.port);
+    opts.known_hosts = Some(server.dir.join("known_hosts"));
+    let mut conn = SshConnection::connect(&opts, Verifier::new(true))
+        .await
+        .unwrap();
+    let key = load_private_key(&server.dir.join("id_plain"), None).unwrap();
+    assert!(
+        conn.auth_key(&current_user(), &key)
+            .await
+            .unwrap()
+            .success()
+    );
+
+    let mut display = X11Display::parse(&format!(":{number}")).unwrap();
+    display.xauthority = Some(authfile);
+    assert!(
+        display.cookie().is_some(),
+        "cookie not found in our Xauthority"
+    );
+    conn.enable_x11_forwarding(display).unwrap();
+
+    let (shell, events) = conn.open_shell(80, 24).await.unwrap();
+    assert!(!conn.x11_refused(), "sshd refused X11 forwarding");
+    // A program on the server reaches Xvfb with the fake cookie sshd gave
+    // it; one without that cookie is turned away by us.
+    shell.write(
+        b"echo display=$DISPLAY; \
+          xdpyinfo >/dev/null && echo x11-$((40+2)); \
+          XAUTHORITY=/dev/null xdpyinfo >/dev/null 2>&1 || echo no-cookie-$((40+1)); \
+          exit\n"
+            .to_vec(),
+    );
+    let text = shell_output(events).await;
+    assert!(text.contains("display=localhost:"), "shell output: {text}");
+    assert!(text.contains("x11-42"), "shell output: {text}");
+    assert!(text.contains("no-cookie-41"), "shell output: {text}");
+
+    // Turned off: new shells do not ask.
+    conn.disable_x11_forwarding();
+    let (shell, events) = conn.open_shell(80, 24).await.unwrap();
+    shell.write(b"echo display=[${DISPLAY:-none}]; exit\n".to_vec());
+    assert!(shell_output(events).await.contains("display=[none]"));
+    conn.disconnect().await.unwrap();
     drop(server);
 }

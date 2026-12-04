@@ -18,19 +18,48 @@ use crate::terminal;
 use crate::transfer_tab::{Source, TransferLinks};
 
 /// Open `profile` in a new tab. `initial_secret` is a password or key
-/// passphrase the user just typed in the connection dialog.
+/// passphrase the user just typed in the connection dialog. `jumps` are
+/// the jump hosts to go through, outermost first (SSH and SFTP only).
 pub fn open_session(
     tab_view: &adw::TabView,
     profile: SessionProfile,
     initial_secret: Option<String>,
+    jumps: Vec<SessionProfile>,
 ) {
     match profile.protocol {
-        Protocol::Ssh => SshTab::open(tab_view, profile, initial_secret),
+        Protocol::Ssh => SshTab::open(tab_view, profile, initial_secret, jumps),
         Protocol::Sftp | Protocol::Ftp | Protocol::Ftps => {
-            crate::files_tab::open(tab_view, profile, initial_secret)
+            crate::files_tab::open(tab_view, profile, initial_secret, jumps)
         }
         Protocol::Rdp => crate::rdp_tab::open(tab_view, profile, initial_secret),
     }
+}
+
+/// Tab tooltip: `user@host:port`, and the jump hosts if any.
+pub fn tooltip(profile: &SessionProfile, jumps: &[SessionProfile]) -> String {
+    let mut text = format!("{}@{}:{}", profile.username, profile.host, profile.port);
+    if !jumps.is_empty() {
+        let names: Vec<&str> = jumps.iter().map(|j| j.name.as_str()).collect();
+        text += &format!("\nvia {}", names.join(" → "));
+    }
+    text
+}
+
+/// Turn on X11 forwarding to this desktop's display (XWayland on Wayland),
+/// or say in the terminal why it cannot be.
+fn x11_forwarding(conn: &SshConnection, status: &async_channel::Sender<String>) {
+    let result = corrosion_ssh::X11Display::from_env()
+        .map_err(|e| e.to_string())
+        .and_then(|d| {
+            let name = d.name.clone();
+            conn.enable_x11_forwarding(d)
+                .map(|()| name)
+                .map_err(|e| e.to_string())
+        });
+    let _ = status.try_send(match result {
+        Ok(name) => format!("X11 forwarding to display {name}"),
+        Err(e) => format!("X11 forwarding is off: {e}"),
+    });
 }
 
 /// Widget name of SSH tab pages, so the window can tell them apart.
@@ -43,6 +72,8 @@ const PANEL_WIDTH: i32 = 280;
 /// disconnects: the banner offers to reconnect into the same terminal.
 struct SshTab {
     profile: SessionProfile,
+    /// Jump hosts, outermost first.
+    jumps: Vec<SessionProfile>,
     initial_secret: RefCell<Option<String>>,
     term: vte::Terminal,
     banner: adw::Banner,
@@ -72,7 +103,12 @@ struct SshTab {
 }
 
 impl SshTab {
-    fn open(tab_view: &adw::TabView, profile: SessionProfile, initial_secret: Option<String>) {
+    fn open(
+        tab_view: &adw::TabView,
+        profile: SessionProfile,
+        initial_secret: Option<String>,
+        jumps: Vec<SessionProfile>,
+    ) {
         let term = terminal::new_terminal();
         let banner = adw::Banner::new("");
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -101,10 +137,7 @@ impl SshTab {
 
         let page = tab_view.append(&root);
         page.set_title(&profile.name);
-        page.set_tooltip(&glib::markup_escape_text(&format!(
-            "{}@{}:{}",
-            profile.username, profile.host, profile.port
-        )));
+        page.set_tooltip(&glib::markup_escape_text(&tooltip(&profile, &jumps)));
         page.set_icon(Some(&gtk::gio::ThemedIcon::new(
             "utilities-terminal-symbolic",
         )));
@@ -112,6 +145,7 @@ impl SshTab {
 
         let tab = Rc::new(SshTab {
             profile,
+            jumps,
             initial_secret: RefCell::new(initial_secret),
             term: term.clone(),
             banner: banner.clone(),
@@ -265,6 +299,7 @@ impl SshTab {
         let req = LoginRequest {
             profile: self.profile.clone(),
             initial_secret: self.initial_secret.take(),
+            jumps: self.jumps.clone(),
         };
         let (cols, rows) = (
             self.term.column_count().max(20) as u32,
@@ -272,10 +307,20 @@ impl SshTab {
         );
 
         let tag = self.tag.clone();
+        let x11 = self.profile.x11_forwarding;
         let task = crate::runtime().spawn(async move {
             let result = async {
+                let x11_status = status_tx.clone();
                 let conn = login::login(req, prompter, status_tx).await?;
+                if x11 {
+                    x11_forwarding(&conn, &x11_status);
+                }
                 let (shell, events) = conn.open_tagged_shell(cols, rows, &tag).await?;
+                if x11 && conn.x11_refused() {
+                    let _ = x11_status.try_send(
+                        "X11 forwarding was refused by the server (it needs X11Forwarding yes in sshd_config and xauth installed)".into(),
+                    );
+                }
                 Ok::<_, Error>((Arc::new(conn), shell, events))
             }
             .await;
