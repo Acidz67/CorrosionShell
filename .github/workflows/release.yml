@@ -1,0 +1,143 @@
+name: Packages
+
+# Builds .deb, .rpm and AppImage packages for x86_64 and aarch64, installs
+# each one in a clean container to check it launches, and on a version tag
+# (v1.2.3) publishes them to a GitHub Release. See packaging/README.md.
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "packaging/**"
+      - "crates/app/Cargo.toml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: package (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            deb_arch: amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            deb_arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out version
+        id: version
+        run: |
+          crate_version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "corrosionshell") | .version')
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [ "$tag_version" != "$crate_version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match the workspace version $crate_version in Cargo.toml. Bump the version, commit, then tag."
+              exit 1
+            fi
+          fi
+          echo "version=$crate_version" >> "$GITHUB_OUTPUT"
+
+      # Built on the oldest supported base (Ubuntu 24.04, glibc 2.39), so
+      # the packages also install on Debian 13, Fedora 40+ and newer.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config file jq dpkg-dev patchelf \
+            libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev libgtksourceview-5-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package-${{ matrix.arch }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+
+      - name: Build
+        run: cargo build --release --locked -p corrosionshell
+
+      - name: .deb
+        run: cargo deb -p corrosionshell --no-build --no-strip -o target/packages/
+
+      - name: .rpm
+        run: cargo generate-rpm -p crates/app -o target/packages/
+
+      - name: AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: packaging/appimage/build-appimage.sh "${{ steps.version.outputs.version }}"
+
+      - name: Smoke test .deb on Ubuntu 24.04
+        run: packaging/test/smoke-test.sh ubuntu:24.04 target/packages/*_${{ matrix.deb_arch }}.deb
+
+      - name: Smoke test .deb on Debian 13
+        run: packaging/test/smoke-test.sh debian:trixie target/packages/*_${{ matrix.deb_arch }}.deb
+
+      - name: Smoke test .rpm on Fedora 43
+        run: packaging/test/smoke-test.sh fedora:43 target/packages/*.${{ matrix.arch }}.rpm
+
+      - name: Smoke test AppImage on Debian 13 (no GTK installed)
+        run: packaging/test/smoke-test.sh debian:trixie target/packages/*-${{ matrix.arch }}.AppImage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: target/packages/*
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body: |
+            ## Install
+
+            **Debian / Ubuntu (24.04+)**: download the `.deb` for your machine (`amd64` for Intel/AMD, `arm64` for ARM), then
+            ```sh
+            sudo apt install ./corrosionshell_*.deb
+            ```
+
+            **Fedora / openSUSE**: download the `.rpm` (`x86_64` or `aarch64`), then
+            ```sh
+            sudo dnf install ./corrosionshell-*.rpm
+            ```
+
+            **Any other distro**: download the `.AppImage` for your architecture, then
+            ```sh
+            chmod +x CorrosionShell-*.AppImage && ./CorrosionShell-*.AppImage
+            ```
+
+            CorrosionShell then appears in your applications menu.

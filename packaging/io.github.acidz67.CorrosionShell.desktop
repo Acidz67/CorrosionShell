@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=CorrosionShell
+GenericName=Remote Connection Client
+Comment=SSH, SFTP, FTP and RDP client with tabs, file browser and editor
+Exec=corrosionshell
+Icon=io.github.acidz67.CorrosionShell
+Terminal=false
+Categories=Network;RemoteAccess;FileTransfer;GTK;
+Keywords=ssh;sftp;ftp;ftps;rdp;remote;terminal;server;
+StartupNotify=true
+StartupWMClass=io.github.acidz67.CorrosionShell
