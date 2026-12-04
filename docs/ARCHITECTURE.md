@@ -146,7 +146,9 @@ login task is aborted and the connection dropped.
 ```
 AdwApplicationWindow
 └── AdwOverlaySplitView
-    ├── sidebar: saved sessions (folders, search, + / edit / delete)
+    ├── sidebar: saved-sessions tree (nested folders, search + quick
+    │   connect, context menus, drag and drop; tree logic in
+    │   core::session_tree, folders persisted by store::ProfileStore)
     └── content: AdwToolbarView
         ├── header bar (new tab menu, connect, settings)
         ├── AdwTabBar
