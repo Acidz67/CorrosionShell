@@ -28,3 +28,56 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 vte.workspace = true
+
+# Linux packages. See packaging/README.md.
+[package.metadata.deb]
+name = "corrosionshell"
+maintainer = "acidz67 <https://github.com/acidz67>"
+copyright = "acidz67"
+section = "net"
+priority = "optional"
+extended-description = """\
+CorrosionShell connects to servers over SSH, SFTP, FTP/FTPS and RDP. \
+Sessions open in tabs, saved logins live in the system keyring, and a \
+remote file browser and syntax-highlighting editor work on files in place."""
+depends = "$auto"
+assets = [
+    ["target/release/corrosionshell", "usr/bin/", "755"],
+    ["../../packaging/io.github.acidz67.CorrosionShell.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/io.github.acidz67.CorrosionShell.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../../packaging/icons/io.github.acidz67.CorrosionShell.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../packaging/icons/io.github.acidz67.CorrosionShell-symbolic.svg", "usr/share/icons/hicolor/symbolic/apps/", "644"],
+    ["../../packaging/icons/io.github.acidz67.CorrosionShell-16.png", "usr/share/icons/hicolor/16x16/apps/io.github.acidz67.CorrosionShell.png", "644"],
+    ["../../packaging/icons/io.github.acidz67.CorrosionShell-32.png", "usr/share/icons/hicolor/32x32/apps/io.github.acidz67.CorrosionShell.png", "644"],
+    ["../../packaging/icons/io.github.acidz67.CorrosionShell-48.png", "usr/share/icons/hicolor/48x48/apps/io.github.acidz67.CorrosionShell.png", "644"],
+    ["../../packaging/icons/io.github.acidz67.CorrosionShell-64.png", "usr/share/icons/hicolor/64x64/apps/io.github.acidz67.CorrosionShell.png", "644"],
+    ["../../packaging/icons/io.github.acidz67.CorrosionShell-128.png", "usr/share/icons/hicolor/128x128/apps/io.github.acidz67.CorrosionShell.png", "644"],
+    ["../../packaging/icons/io.github.acidz67.CorrosionShell-256.png", "usr/share/icons/hicolor/256x256/apps/io.github.acidz67.CorrosionShell.png", "644"],
+    ["../../packaging/icons/io.github.acidz67.CorrosionShell-512.png", "usr/share/icons/hicolor/512x512/apps/io.github.acidz67.CorrosionShell.png", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "corrosionshell"
+summary = "SSH, SFTP, FTP and RDP client"
+# RPM requires a License tag. Replace once the project picks a license
+# (and set `license` under [package] / [workspace.package] instead).
+license = "LicenseRef-Unspecified"
+url = "https://github.com/acidz67/corrosionshell"
+description = """\
+CorrosionShell connects to servers over SSH, SFTP, FTP/FTPS and RDP. \
+Sessions open in tabs, saved logins live in the system keyring, and a \
+remote file browser and syntax-highlighting editor work on files in place."""
+assets = [
+    { source = "target/release/corrosionshell", dest = "/usr/bin/corrosionshell", mode = "755" },
+    { source = "../../packaging/io.github.acidz67.CorrosionShell.desktop", dest = "/usr/share/applications/io.github.acidz67.CorrosionShell.desktop", mode = "644" },
+    { source = "../../packaging/io.github.acidz67.CorrosionShell.metainfo.xml", dest = "/usr/share/metainfo/io.github.acidz67.CorrosionShell.metainfo.xml", mode = "644" },
+    { source = "../../packaging/icons/io.github.acidz67.CorrosionShell.svg", dest = "/usr/share/icons/hicolor/scalable/apps/io.github.acidz67.CorrosionShell.svg", mode = "644" },
+    { source = "../../packaging/icons/io.github.acidz67.CorrosionShell-symbolic.svg", dest = "/usr/share/icons/hicolor/symbolic/apps/io.github.acidz67.CorrosionShell-symbolic.svg", mode = "644" },
+    { source = "../../packaging/icons/io.github.acidz67.CorrosionShell-16.png", dest = "/usr/share/icons/hicolor/16x16/apps/io.github.acidz67.CorrosionShell.png", mode = "644" },
+    { source = "../../packaging/icons/io.github.acidz67.CorrosionShell-32.png", dest = "/usr/share/icons/hicolor/32x32/apps/io.github.acidz67.CorrosionShell.png", mode = "644" },
+    { source = "../../packaging/icons/io.github.acidz67.CorrosionShell-48.png", dest = "/usr/share/icons/hicolor/48x48/apps/io.github.acidz67.CorrosionShell.png", mode = "644" },
+    { source = "../../packaging/icons/io.github.acidz67.CorrosionShell-64.png", dest = "/usr/share/icons/hicolor/64x64/apps/io.github.acidz67.CorrosionShell.png", mode = "644" },
+    { source = "../../packaging/icons/io.github.acidz67.CorrosionShell-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/io.github.acidz67.CorrosionShell.png", mode = "644" },
+    { source = "../../packaging/icons/io.github.acidz67.CorrosionShell-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/io.github.acidz67.CorrosionShell.png", mode = "644" },
+    { source = "../../packaging/icons/io.github.acidz67.CorrosionShell-512.png", dest = "/usr/share/icons/hicolor/512x512/apps/io.github.acidz67.CorrosionShell.png", mode = "644" },
+]

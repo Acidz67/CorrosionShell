@@ -164,6 +164,23 @@ header bar, the buttons on each pane's title bar, or the keyboard:
 * SSH tunnels (local, remote, SOCKS) and jump hosts
 * X11 forwarding for remote graphical programs
 
+## Install
+
+Packages for x86_64 and ARM (aarch64) are on the
+[Releases page](https://github.com/acidz67/corrosionshell/releases). Pick the
+file for your distro and machine (`x86_64`/`amd64` for Intel and AMD,
+`aarch64`/`arm64` for ARM):
+
+* **Fedora 40+ / openSUSE:** `sudo dnf install ./corrosionshell-<version>-1.x86_64.rpm`
+  (dnf also takes the download URL directly)
+* **Debian 13+ / Ubuntu 24.04+:** `sudo apt install ./corrosionshell_<version>-1_amd64.deb`
+* **Anything else:** `chmod +x CorrosionShell-<version>-x86_64.AppImage` and run it.
+  It bundles GTK and needs glibc 2.39 or newer.
+
+CorrosionShell then appears in your applications menu. See
+[packaging/README.md](packaging/README.md) for how packages and releases are
+made.
+
 ## Building
 
 Needs Rust 1.95+ and the GTK development packages.
