@@ -21,7 +21,28 @@ and are being wired into the UI; RDP is a stub. See
 
 ## Install
 
-Packages for x86_64 and ARM (aarch64) are on the
+One line, on x86_64 or ARM (aarch64):
+
+```sh
+curl -fsSL https://github.com/acidz67/corrosionshell/releases/latest/download/install.sh | sh
+```
+
+It installs the latest release with your package manager: the `.rpm` with
+dnf on Fedora (or zypper on openSUSE), the `.deb` with apt on Debian and
+Ubuntu, and the AppImage in `~/.local/bin` everywhere else (including Fedora
+Silverblue and other image-based systems). Downloads are checked against the
+release's `SHA256SUMS`. Run the same line again to upgrade. Options go after
+`sh -s --`:
+
+```sh
+curl -fsSL https://github.com/acidz67/corrosionshell/releases/latest/download/install.sh | sh -s -- --appimage   # force the AppImage
+curl -fsSL https://github.com/acidz67/corrosionshell/releases/latest/download/install.sh | sh -s -- --version v0.1.0
+curl -fsSL https://github.com/acidz67/corrosionshell/releases/latest/download/install.sh | sh -s -- --uninstall
+```
+
+### Manual install
+
+Packages are also on the
 [Releases page](https://github.com/acidz67/corrosionshell/releases). Pick the
 file for your distro and machine (`x86_64`/`amd64` for Intel and AMD,
 `aarch64`/`arm64` for ARM):
