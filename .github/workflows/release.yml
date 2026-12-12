@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release.yml"
+      - "install.sh"
       - "packaging/**"
       - "crates/app/Cargo.toml"
   workflow_dispatch:
@@ -18,6 +19,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  installer-lint:
+    name: shellcheck install.sh
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -s sh install.sh && shellcheck packaging/test/*.sh
+
   package:
     name: package (${{ matrix.arch }})
     strategy:
@@ -93,6 +101,24 @@ jobs:
       - name: Smoke test AppImage on Debian 13 (no GTK installed)
         run: packaging/test/smoke-test.sh debian:trixie target/packages/*-${{ matrix.arch }}.AppImage
 
+      # The one-line installer, run as a normal user with sudo the way
+      # `curl ... | sh` is, against the packages just built.
+      - name: Checksums for the installer test
+        working-directory: target/packages
+        run: sha256sum * > SHA256SUMS
+
+      - name: install.sh on Fedora 43 (rpm via dnf)
+        run: packaging/test/install-test.sh fedora:43 target/packages
+
+      - name: install.sh on Ubuntu 24.04 (deb via apt)
+        run: packaging/test/install-test.sh ubuntu:24.04 target/packages
+
+      - name: install.sh --appimage on Debian 13
+        run: packaging/test/install-test.sh debian:trixie target/packages --appimage
+
+      - name: Drop the test checksums
+        run: rm target/packages/SHA256SUMS
+
       - uses: actions/upload-artifact@v4
         with:
           name: packages-${{ matrix.arch }}
@@ -102,20 +128,30 @@ jobs:
   release:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: package
+    needs: [package, installer-lint]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: install.sh
+          sparse-checkout-cone-mode: false
+          path: src
+
       - uses: actions/download-artifact@v4
         with:
           pattern: packages-*
           merge-multiple: true
           path: dist
 
+      # install.sh rides along as a release asset, so
+      # releases/latest/download/install.sh is always the newest installer.
       - name: Checksums
         working-directory: dist
-        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
+        run: |
+          cp ../src/install.sh .
+          sha256sum * > SHA256SUMS && cat SHA256SUMS
 
       - uses: softprops/action-gh-release@v2
         with:
@@ -124,6 +160,14 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
             ## Install
+
+            One line, on x86_64 or ARM. It picks the `.rpm` on Fedora/openSUSE, the `.deb` on Debian/Ubuntu, and the AppImage everywhere else, and checks it against `SHA256SUMS`:
+            ```sh
+            curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | sh
+            ```
+            Add `-s -- --appimage` to force the AppImage, or `-s -- --uninstall` to remove it.
+
+            Or download a package yourself:
 
             **Debian / Ubuntu (24.04+)**: download the `.deb` for your machine (`amd64` for Intel/AMD, `arm64` for ARM), then
             ```sh
@@ -141,3 +185,22 @@ jobs:
             ```
 
             CorrosionShell then appears in your applications menu.
+
+  # Run the real one-liner against the release that was just published.
+  verify-release:
+    name: verify install on ${{ matrix.image }}
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["fedora:43", "ubuntu:24.04"]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: curl install.sh | sh
+        run: |
+          docker run --rm -e TAG="$GITHUB_REF_NAME" -e REPO="$GITHUB_REPOSITORY" "${{ matrix.image }}" bash -euo pipefail -c '
+            if command -v dnf >/dev/null; then dnf install -y -q curl >/dev/null
+            else apt-get update -qq && apt-get install -y -q --no-install-recommends curl ca-certificates >/dev/null; fi
+            curl -fsSL "https://github.com/$REPO/releases/download/$TAG/install.sh" | sh -s -- --version "$TAG"
+            test -x /usr/bin/corrosionshell
+          '

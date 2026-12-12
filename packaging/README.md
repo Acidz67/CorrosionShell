@@ -21,6 +21,8 @@ glibc 2.39 or newer and needs nothing else installed.
 | `icons/` | App icon: SVG source plus 128 and 256 px PNGs rendered from it |
 | `appimage/build-appimage.sh` | Builds the AppImage for the host architecture |
 | `test/smoke-test.sh` | Installs a package in a clean container and checks the window opens |
+| `../install.sh` | One-line installer (`curl ... \| sh`), published as a release asset |
+| `test/install-test.sh` | Runs `install.sh` as a sudo user in a clean container against local packages |
 
 The `.deb` and `.rpm` contents are listed in `crates/app/Cargo.toml` under
 `[package.metadata.deb]` and `[package.metadata.generate-rpm]`.
@@ -42,9 +44,13 @@ done
 
 The **Packages** workflow (`.github/workflows/release.yml`) builds every
 package on native x86_64 and arm64 runners, installs each one in clean
-Ubuntu 24.04, Debian 13 and Fedora 43 containers to check it starts, and then
-creates a GitHub Release with the packages and a `SHA256SUMS` file. A tag with
-a hyphen (`v0.2.0-beta.1`) becomes a pre-release. The workflow refuses a tag
+Ubuntu 24.04, Debian 13 and Fedora 43 containers to check it starts, and
+runs `install.sh` against them on Fedora 43 (rpm), Ubuntu 24.04 (deb) and
+Debian 13 (AppImage). It then creates a GitHub Release with the packages,
+`install.sh` and a `SHA256SUMS` file, and finally runs the real one-liner
+against that release on Fedora and Ubuntu. A tag with
+a hyphen (`v0.2.0-beta.1`) becomes a pre-release, which the one-liner skips
+unless asked for with `--version`. The workflow refuses a tag
 that doesn't match the version in `Cargo.toml`.
 
 To get packages without releasing, run the workflow by hand from the Actions
