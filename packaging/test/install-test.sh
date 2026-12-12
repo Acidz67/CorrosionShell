@@ -31,7 +31,7 @@ docker run --rm --network host ${SMOKE_DOCKER_ARGS:-} \
 log() { echo "--- $*"; }
 log "preparing a normal user with sudo"
 if command -v dnf >/dev/null; then
-  dnf install -y -q curl sudo >/dev/null
+  dnf install -y -q curl sudo shadow-utils >/dev/null
 else
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq && apt-get install -y -q --no-install-recommends curl sudo ca-certificates >/dev/null
@@ -40,7 +40,7 @@ useradd -m tester
 echo "tester ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/tester
 
 log "curl install.sh | sh -s -- $OPTS"
-su - tester -c "cat /install.sh | CORROSIONSHELL_DOWNLOAD_URL=$CORROSIONSHELL_DOWNLOAD_URL sh -s -- $OPTS"
+sudo -u tester -H sh -c "cat /install.sh | CORROSIONSHELL_DOWNLOAD_URL=$CORROSIONSHELL_DOWNLOAD_URL sh -s -- $OPTS"
 
 case " $OPTS " in
   *" --appimage "*)
@@ -56,10 +56,10 @@ esac
 log "installed"
 
 log "running the installer again (upgrade/reinstall path)"
-su - tester -c "cat /install.sh | CORROSIONSHELL_DOWNLOAD_URL=$CORROSIONSHELL_DOWNLOAD_URL sh -s -- $OPTS"
+sudo -u tester -H sh -c "cat /install.sh | CORROSIONSHELL_DOWNLOAD_URL=$CORROSIONSHELL_DOWNLOAD_URL sh -s -- $OPTS"
 
 log "uninstall"
-su - tester -c "sh /install.sh --uninstall"
+sudo -u tester -H sh -c "sh /install.sh --uninstall"
 test ! -e /usr/bin/corrosionshell
 test ! -e /home/tester/.local/bin/corrosionshell
 log PASS
