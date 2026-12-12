@@ -268,6 +268,12 @@ cargo run -p corrosionshell
   before trusting it. A *changed* key is always refused, with the
   `ssh-keygen -R` command to run if the change is expected.
 * **Copy / paste** in terminals: Ctrl+Shift+C / Ctrl+Shift+V.
+* **Right-click** a terminal (or press Menu / Shift+F10) for copy, paste,
+  select all, find, zoom, reset, the file panel and transfer tab (SSH), and
+  split/close pane. **Find** searches the scrollback: Enter or Ctrl+Shift+G
+  goes up, Shift+Enter or Ctrl+G goes down, Escape closes it. It ignores
+  case unless the text has capitals. Apps that use the mouse (vim, htop)
+  get right-clicks themselves; hold Shift to open the menu there.
 * When a session ends, a banner offers **Reconnect** in the same tab.
 
 ![Unknown host key prompt](docs/img/host-key.png)
